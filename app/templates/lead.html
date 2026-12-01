@@ -194,6 +194,12 @@
     {% endif %}
 
     <!-- Actions -->
+    {# Leads synced from the Google Ads API (since 2026-11-16) have no lead_url:
+       the API doesn't expose the internal id Google's lead page uses, so fall
+       back to the account's LSA inbox. #}
+    {% set inbox_url = current_client.lead_list_url if current_client else None %}
+    {% set google_url = lead.lead_url or inbox_url %}
+    {% set google_label = "Open in Google LSA" if lead.lead_url else "Open Google LSA Inbox" %}
     {% if not portal_mode %}
     <div class="card border-0 shadow-sm">
       <div class="card-body d-grid gap-2">
@@ -212,9 +218,9 @@
           <i class="bi bi-arrow-clockwise me-1"></i>Re-analyze Only
         </button>
         {% endif %}
-        {% if lead.lead_url %}
-        <a href="{{ lead.lead_url }}" target="_blank" class="btn btn-outline-secondary btn-sm">
-          <i class="bi bi-box-arrow-up-right me-1"></i>Open in Google LSA
+        {% if google_url %}
+        <a href="{{ google_url }}" target="_blank" rel="noopener" class="btn btn-outline-secondary btn-sm">
+          <i class="bi bi-box-arrow-up-right me-1"></i>{{ google_label }}
         </a>
         {% endif %}
         <button class="btn btn-outline-danger btn-sm" onclick="deleteLead()">
@@ -222,11 +228,11 @@
         </button>
       </div>
     </div>
-    {% elif lead.lead_url %}
+    {% elif google_url %}
     <div class="card border-0 shadow-sm">
       <div class="card-body d-grid">
-        <a href="{{ lead.lead_url }}" target="_blank" class="btn btn-outline-secondary btn-sm">
-          <i class="bi bi-box-arrow-up-right me-1"></i>Open in Google LSA
+        <a href="{{ google_url }}" target="_blank" rel="noopener" class="btn btn-outline-secondary btn-sm">
+          <i class="bi bi-box-arrow-up-right me-1"></i>{{ google_label }}
         </a>
       </div>
     </div>
