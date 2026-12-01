@@ -94,8 +94,8 @@
           <button type="submit" class="btn btn-sm btn-outline-primary"><i class="bi bi-send me-1"></i>Send a test email</button>
         </form>
         {% else %}
-        <p class="small text-muted mb-0">Not set up yet. Add <code>ALERT_EMAIL_TO</code>, <code>SMTP_HOST</code>, <code>SMTP_PORT</code>,
-          <code>SMTP_USER</code> and <code>SMTP_PASSWORD</code> on Railway. Until then, problems only show on the Agency dashboard.</p>
+        <p class="small text-muted mb-0">Not set up yet. Add <code>ALERT_EMAIL_TO</code>, <code>ALERT_EMAIL_FROM</code> and
+          <code>POSTMARK_SERVER_TOKEN</code> on Railway (Railway blocks plain SMTP on non-Pro plans). Until then, problems only show on the Agency dashboard.</p>
         {% endif %}
       </div>
     </div>

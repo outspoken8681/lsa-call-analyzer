@@ -1380,7 +1380,7 @@ def _set_admin_cookie(response, value: str) -> None:
 async def admin_google_start(request: Request):
     if not _google_login_configured():
         return _login_page(request, "Google sign-in isn't set up yet (GOOGLE_LOGIN_CLIENT_ID / "
-                                    "GOOGLE_LOGIN_CLIENT_SECRET).", status_code=503)
+                                    "GOOGLE_LOGIN_CLIENT_SECRET).", status_code=400)
     state, nonce = _secrets.token_urlsafe(24), _secrets.token_urlsafe(24)
     params = {
         "client_id": GOOGLE_LOGIN_CLIENT_ID,
@@ -1436,7 +1436,7 @@ async def admin_google_callback(request: Request, code: str = "", state: str = "
         claims = _decode_id_token_claims(r.json()["id_token"])
     except Exception as e:
         logger.warning(f"[login] Google sign-in failed: {e}")
-        return _login_page(request, "Google sign-in didn't complete. Please try again.", 502)
+        return _login_page(request, "Google sign-in didn't complete. Please try again.", 400)
 
     email = (claims.get("email") or "").lower()
     valid = (claims.get("iss") in _GOOGLE_ISSUERS
@@ -1523,7 +1523,8 @@ async def admin_alerts_test(request: Request, _csrf: None = Depends(_csrf_form))
                                 f"{', '.join(alerts.recipients())}.")
     except Exception as e:
         logger.warning(f"[alerts] test email failed: {e}")
-        return await _team_page(request, error=f"Test email failed: {e}", status_code=502)
+        # 4xx, not 502: Cloudflare replaces 5xx gateway errors with its own page.
+        return await _team_page(request, error=f"Test email failed: {e}", status_code=400)
     await _log(request, "Sent test alert email", detail=", ".join(alerts.recipients()))
     return await _team_page(request, notice=f"Test email sent to {', '.join(alerts.recipients())}.")
 
@@ -2316,7 +2317,8 @@ async def send_google_feedback(request: Request, lead_id: str, _csrf: None = Dep
             decision = await ads_api.provide_lead_feedback(cid, lead_id, answer, reason, comment)
         except ads_api.AdsApiError as e:
             logger.warning(f"[{client['slug']}] Lead {lead_id}: rating not sent: {e}")
-            raise HTTPException(status_code=502, detail=f"Google didn't accept the rating: {e}")
+            # 424, not 502: Cloudflare replaces 502s with its own page and the JSON is lost.
+            raise HTTPException(status_code=424, detail=f"Google didn't accept the rating: {e}")
         record = {"answer": answer, "reason": reason, "comment": comment, "credit_decision": decision,
                   "sent_by": (_current_admin(request) or {}).get("name"),
                   # Eastern, like the other displayed times (fmt_call_date shows it as-is).

@@ -17,15 +17,20 @@ One email per run lists new problems, daily reminders for ongoing ones, and
 problems that cleared. State lives in app_settings ("alert_state"), so
 restarts don't resend. Nothing here raises: alerting must never break syncing.
 
-Email (any SMTP server; Google Workspace: smtp.gmail.com:587 + an app password):
-  ALERT_EMAIL_TO       comma-separated recipients
-  SMTP_HOST / SMTP_PORT (587 STARTTLS or 465 SSL) / SMTP_USER / SMTP_PASSWORD
-  ALERT_EMAIL_FROM     optional, defaults to SMTP_USER
+Email:
+  ALERT_EMAIL_TO         comma-separated recipients
+  ALERT_EMAIL_FROM       sender, e.g. "LSA Analyzer <flo@tripletakemarketing.com>"
+  POSTMARK_SERVER_TOKEN  send through Postmark's HTTPS API (preferred). Railway
+                         blocks outbound SMTP ports on non-Pro plans, so SMTP
+                         times out there. If SMTP_HOST is smtp.postmarkapp.com,
+                         SMTP_PASSWORD (the Server API token) is used the same way.
+  SMTP_HOST / SMTP_PORT / SMTP_USER / SMTP_PASSWORD   any other SMTP server
 Failed deploys and the whole app being down can't be detected from inside the
 app: use Railway's deploy notifications and an uptime monitor on /health.
 """
 
 import asyncio
+import httpx
 import json
 import logging
 import os
@@ -65,24 +70,58 @@ def recipients() -> list[str]:
     return [a.strip() for a in _env("ALERT_EMAIL_TO").split(",") if a.strip()]
 
 
+def _postmark_token() -> str:
+    token = _env("POSTMARK_SERVER_TOKEN")
+    if not token and _env("SMTP_HOST").lower().endswith("postmarkapp.com"):
+        token = _env("SMTP_PASSWORD")   # Postmark's SMTP password is the Server API token
+    return token
+
+
+def _smtp_configured() -> bool:
+    return bool(_env("SMTP_HOST") and _env("SMTP_USER") and _env("SMTP_PASSWORD"))
+
+
 def email_configured() -> bool:
-    return bool(recipients() and _env("SMTP_HOST") and _env("SMTP_USER") and _env("SMTP_PASSWORD"))
+    return bool(recipients() and (_postmark_token() or _smtp_configured()))
+
+
+def _sender() -> str:
+    return _env("ALERT_EMAIL_FROM") or _env("SMTP_USER")
+
+
+async def _send_postmark(subject: str, body: str) -> None:
+    async with httpx.AsyncClient(timeout=20) as http:
+        r = await http.post("https://api.postmarkapp.com/email", headers={
+            "Accept": "application/json", "Content-Type": "application/json",
+            "X-Postmark-Server-Token": _postmark_token(),
+        }, json={
+            "From": _sender(), "To": ", ".join(recipients()), "Subject": subject, "TextBody": body,
+            "MessageStream": "outbound",
+            # So mail systems treat it as automatic mail (no auto-replies back).
+            "Headers": [{"Name": "Auto-Submitted", "Value": "auto-generated"}],
+        })
+    try:
+        j = r.json()
+    except ValueError:
+        j = {}
+    if r.status_code != 200 or j.get("ErrorCode", 0) != 0:
+        raise RuntimeError(f"Postmark refused the email: {j.get('Message') or r.text[:200]} (HTTP {r.status_code})")
 
 
 def _send_sync(subject: str, body: str) -> None:
     msg = EmailMessage()
     msg["Subject"] = subject
-    msg["From"] = _env("ALERT_EMAIL_FROM") or _env("SMTP_USER")
+    msg["From"] = _sender()
     msg["To"] = ", ".join(recipients())
     msg.set_content(body)
     host, port = _env("SMTP_HOST"), int(_env("SMTP_PORT", "587"))
     ctx = ssl.create_default_context()
     if port == 465:
-        with smtplib.SMTP_SSL(host, port, context=ctx, timeout=30) as s:
+        with smtplib.SMTP_SSL(host, port, context=ctx, timeout=20) as s:
             s.login(_env("SMTP_USER"), _env("SMTP_PASSWORD"))
             s.send_message(msg)
     else:
-        with smtplib.SMTP(host, port, timeout=30) as s:
+        with smtplib.SMTP(host, port, timeout=20) as s:
             s.starttls(context=ctx)
             s.login(_env("SMTP_USER"), _env("SMTP_PASSWORD"))
             s.send_message(msg)
@@ -91,8 +130,11 @@ def _send_sync(subject: str, body: str) -> None:
 async def send_email(subject: str, body: str) -> None:
     """Send one email to ALERT_EMAIL_TO. Raises on failure (callers decide)."""
     if not email_configured():
-        raise RuntimeError("Alert email isn't configured (ALERT_EMAIL_TO, SMTP_HOST, SMTP_USER, SMTP_PASSWORD).")
-    await asyncio.to_thread(_send_sync, subject, body)
+        raise RuntimeError("Alert email isn't configured (ALERT_EMAIL_TO plus POSTMARK_SERVER_TOKEN or SMTP_*).")
+    if _postmark_token():
+        await _send_postmark(subject, body)
+    else:
+        await asyncio.to_thread(_send_sync, subject, body)
 
 
 # ── Sync bookkeeping (called from the sync code) ──────────────────────────────
