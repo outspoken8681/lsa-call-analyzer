@@ -291,7 +291,18 @@
 
 <div class="card border-0 shadow-sm">
   <div class="table-responsive">
-    <table class="table table-hover mb-0 align-middle">
+    <style>
+      /* Phones: four columns (caller, date, answered, score); every detail is one tap away. */
+      @media (max-width: 575.98px) {
+        .leads-table th:nth-child(n+2):nth-child(-n+4), .leads-table td:nth-child(n+2):nth-child(-n+4),
+        .leads-table th:nth-child(6), .leads-table td:nth-child(6),
+        .leads-table th:nth-child(8), .leads-table td:nth-child(8),
+        .leads-table th:nth-child(n+10), .leads-table td:nth-child(n+10) { display: none; }
+        .leads-table td, .leads-table th { white-space: normal !important; font-size: .85rem; }
+        .leads-table td:first-child { white-space: nowrap !important; }
+      }
+    </style>
+    <table class="table table-hover mb-0 align-middle leads-table">
       <thead class="table-light">
         <tr id="sort-row">
           <th data-col="0" class="sortable">Caller ID <i class="bi bi-arrow-down-up sort-icon"></i></th>

@@ -118,7 +118,8 @@
     </div>
     {% endif %}
 
-    <!-- Pipeline status -->
+    <!-- Pipeline status (team only: internal steps and raw errors mean nothing to clients) -->
+    {% if not portal_mode %}
     <div class="card border-0 shadow-sm mb-3">
       <div class="card-body">
         <h6 class="fw-semibold mb-3">Pipeline Status</h6>
@@ -153,6 +154,7 @@
         {% endif %}
       </div>
     </div>
+    {% endif %}
 
     <!-- CRM Webhook status (admin only) -->
     {% if not portal_mode and webhook_deliveries %}
