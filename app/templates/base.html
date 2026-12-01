@@ -194,6 +194,12 @@
 
         {% block nav_extra %}{% endblock %}
 
+        {% if portal_mode and portal_slug %}
+        <form method="post" action="/portal/{{ portal_slug }}/logout" class="m-0">
+          <input type="hidden" name="csrf_token">
+          <button type="submit" class="btn btn-sm btn-light"><i class="bi bi-box-arrow-right me-1"></i>Sign out</button>
+        </form>
+        {% endif %}
         {% if not portal_mode %}
         <a href="/admin/team" class="btn btn-sm btn-light" title="Team logins and activity log">
           <i class="bi bi-people me-1"></i>{{ current_admin.name if current_admin and current_admin.id else 'Team' }}

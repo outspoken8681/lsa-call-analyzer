@@ -262,7 +262,7 @@
     {% if not portal_mode %}
     <div class="card border-0 shadow-sm">
       <div class="card-body d-grid gap-2">
-        {% if current_client and current_client.portal_password %}
+        {% if current_client and (current_client.portal_password or current_client.slug in (portal_user_slugs or [])) %}
         <button class="btn btn-success btn-sm" id="btn-copy-client-link"
                 data-link="{{ base_url }}/portal/{{ current_client.slug }}/leads/{{ lead.id }}"
                 onclick="copyClientLink(this)">

@@ -82,20 +82,30 @@ def _smtp_configured() -> bool:
 
 
 def email_configured() -> bool:
-    return bool(recipients() and (_postmark_token() or _smtp_configured()))
+    return bool(recipients() and sending_configured())
+
+
+def sending_configured() -> bool:
+    """Can send email at all (to anyone), regardless of the alert recipient list."""
+    return bool(_postmark_token() or _smtp_configured())
+
+
+def client_sender() -> str:
+    """From address for email to clients (sign-in links, digests)."""
+    return _env("CLIENT_EMAIL_FROM") or _sender()
 
 
 def _sender() -> str:
     return _env("ALERT_EMAIL_FROM") or _env("SMTP_USER")
 
 
-async def _send_postmark(subject: str, body: str) -> None:
+async def _send_postmark(subject: str, body: str, to: list[str], sender: str) -> None:
     async with httpx.AsyncClient(timeout=20) as http:
         r = await http.post("https://api.postmarkapp.com/email", headers={
             "Accept": "application/json", "Content-Type": "application/json",
             "X-Postmark-Server-Token": _postmark_token(),
         }, json={
-            "From": _sender(), "To": ", ".join(recipients()), "Subject": subject, "TextBody": body,
+            "From": sender, "To": ", ".join(to), "Subject": subject, "TextBody": body,
             "MessageStream": "outbound",
             # So mail systems treat it as automatic mail (no auto-replies back).
             "Headers": [{"Name": "Auto-Submitted", "Value": "auto-generated"}],
@@ -108,11 +118,11 @@ async def _send_postmark(subject: str, body: str) -> None:
         raise RuntimeError(f"Postmark refused the email: {j.get('Message') or r.text[:200]} (HTTP {r.status_code})")
 
 
-def _send_sync(subject: str, body: str) -> None:
+def _send_sync(subject: str, body: str, to: list[str], sender: str) -> None:
     msg = EmailMessage()
     msg["Subject"] = subject
-    msg["From"] = _sender()
-    msg["To"] = ", ".join(recipients())
+    msg["From"] = sender
+    msg["To"] = ", ".join(to)
     msg.set_content(body)
     host, port = _env("SMTP_HOST"), int(_env("SMTP_PORT", "587"))
     ctx = ssl.create_default_context()
@@ -128,13 +138,23 @@ def _send_sync(subject: str, body: str) -> None:
 
 
 async def send_email(subject: str, body: str) -> None:
-    """Send one email to ALERT_EMAIL_TO. Raises on failure (callers decide)."""
+    """Send one email to the team (ALERT_EMAIL_TO). Raises on failure (callers decide)."""
     if not email_configured():
         raise RuntimeError("Alert email isn't configured (ALERT_EMAIL_TO plus POSTMARK_SERVER_TOKEN or SMTP_*).")
+    await send_email_to(recipients(), subject, body, _sender())
+
+
+async def send_email_to(to: list[str], subject: str, body: str, sender: str | None = None) -> None:
+    """Send one email to the given addresses. Raises on failure."""
+    if not sending_configured():
+        raise RuntimeError("Email isn't configured (POSTMARK_SERVER_TOKEN or SMTP_*).")
+    if not to:
+        raise RuntimeError("No recipients.")
+    sender = sender or _sender()
     if _postmark_token():
-        await _send_postmark(subject, body)
+        await _send_postmark(subject, body, to, sender)
     else:
-        await asyncio.to_thread(_send_sync, subject, body)
+        await asyncio.to_thread(_send_sync, subject, body, to, sender)
 
 
 # ── Sync bookkeeping (called from the sync code) ──────────────────────────────

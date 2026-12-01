@@ -63,6 +63,16 @@ from app.database import (
     upsert_lead,
     set_client_offboarding,
     get_client_setup_stats,
+    list_portal_users,
+    get_portal_user,
+    find_portal_user,
+    create_portal_user,
+    update_portal_user,
+    touch_portal_login,
+    create_portal_login_link,
+    peek_portal_login_link,
+    consume_portal_login_link,
+    delete_old_portal_login_links,
     list_admin_users,
     get_admin_user,
     get_admin_user_by_email,
@@ -269,9 +279,49 @@ async def _log(request: Request, action: str, client_id: int | None = None,
         logger.warning(f"[activity] could not record {action}: {e}")
 
 
+# ── Client portal identity ────────────────────────────────────────────────────
+# Clients' people sign in with a one-time link emailed to them (portal_users).
+# Their cookie carries "pu:<user id>:<session_version>". A client with no portal
+# users still uses its shared portal password (cookie = the client's slug); once
+# it has one, the shared password and old shared sessions stop working.
+_portal_users: dict[int, dict] = {}   # active users: id -> {id, client_id, client_slug, client_name, name, email, session_version}
+_portal_user_slugs: set[str] = set()  # clients that have at least one active portal user
+PORTAL_LINK_MINUTES = 20
+
+
+async def _reload_portal_users() -> None:
+    users = await list_portal_users()
+    _portal_users.clear()
+    _portal_user_slugs.clear()
+    for u in users:
+        if u["is_active"]:
+            _portal_users[u["id"]] = {k: u[k] for k in ("id", "client_id", "client_slug", "client_name",
+                                                         "name", "email", "session_version")}
+            _portal_user_slugs.add(u["client_slug"])
+
+
+def _current_portal_user(request: Request) -> dict | None:
+    val = _unsign(request.cookies.get("portal_session")) or ""
+    if not val.startswith("pu:"):
+        return None
+    try:
+        _, uid, ver = val.split(":")
+        user = _portal_users.get(int(uid))
+    except (ValueError, TypeError):
+        return None
+    return user if user and user["session_version"] == int(ver) else None
+
+
 def _portal_slug(request: Request) -> str | None:
-    token = request.cookies.get("portal_session")
-    return _unsign(token)
+    """The client slug this browser is signed in to, or None."""
+    val = _unsign(request.cookies.get("portal_session"))
+    if not val:
+        return None
+    if val.startswith("pu:"):
+        user = _current_portal_user(request)
+        return user["client_slug"] if user else None
+    # Shared-password session: only valid while the client has no portal users.
+    return None if val in _portal_user_slugs else val
 
 
 _scheduler = AsyncIOScheduler()
@@ -299,6 +349,10 @@ async def _scheduled_sync():
 
 async def _run_retention() -> None:
     result = await retention.run()
+    try:
+        await delete_old_portal_login_links()
+    except Exception as e:
+        logger.warning(f"[retention] could not clear old sign-in links: {e}")
     for name in result["deleted_clients"]:
         try:
             if alerts.email_configured():
@@ -319,6 +373,7 @@ async def _run_alert_checks() -> None:
 async def lifespan(app: FastAPI):
     await init_db()
     await _reload_admin_users()
+    await _reload_portal_users()
 
     # Webhook retry checker — always active (works on Railway and locally)
     _scheduler.add_job(
@@ -452,6 +507,7 @@ async def _admin_context(request: Request) -> dict:
         "base_url": base,
         "sync_enabled": SYNC_ENABLED,
         "current_admin": current_admin,
+        "portal_user_slugs": _portal_user_slugs,
         # Signed in with the shared password: nudge toward personal logins.
         "shared_admin_session": bool(current_admin) and current_admin.get("id") is None,
     }
@@ -1541,8 +1597,8 @@ def _setup_checklist(client: dict, stats: dict, manager: str) -> list[dict] | No
         {"label": "Leads analyzed", "done": analyzed > 0 and stuck == 0,
          "hint": "No leads analyzed yet; they appear after the first sync that finds leads." if analyzed == 0
                  else f"{stuck} recent lead(s) not analyzed yet; see the Agency dashboard for the cause."},
-        {"label": "Client portal set up", "done": bool(client.get("portal_password")),
-         "hint": "Set a portal password below so the client can see their leads. Share it by phone, not email."},
+        {"label": "Client portal set up", "done": bool(client.get("portal_password")) or client["slug"] in _portal_user_slugs,
+         "hint": "Add the client's people under Portal users below; they sign in with a link emailed to them."},
     ]
 
 
@@ -1565,6 +1621,11 @@ async def admin_clients(request: Request):
     manager = _manager_account_id()
     setup = {c["id"]: _setup_checklist(c, stats.get(c["id"], {}), manager) for c in ctx["all_clients"]}
     gaps = [c["name"] for c in ctx["all_clients"] if setup.get(c["id"]) and not all(i["done"] for i in setup[c["id"]])]
+    portal_users: dict[int, list] = {}
+    for u in await list_portal_users():
+        portal_users.setdefault(u["client_id"], []).append(u)
+    for c in ctx["all_clients"]:
+        c["_portal_users"] = portal_users.get(c["id"], [])
     accounts = await ads_api.manager_account_choices()
     for a in accounts:
         a["label"] = f"{a['name']} ({ads_api.format_customer_id(a['id'])})"
@@ -1641,6 +1702,69 @@ async def admin_update_client(
     await update_client(client_id, updates)
     if portal_password:
         await _log(request, "Set client portal password", client_id=client_id)
+    return RedirectResponse("/admin/clients", status_code=302)
+
+
+@app.post("/admin/clients/{client_id}/portal-users")
+async def admin_add_portal_user(request: Request, client_id: int, name: str = Form(...), email: str = Form(...),
+                                invite: str = Form(""), _csrf: None = Depends(_csrf_form)):
+    if not _is_admin(request):
+        return RedirectResponse("/admin/login", status_code=302)
+    client = await get_client(client_id)
+    if not client:
+        raise HTTPException(status_code=404)
+    name, email = name.strip(), email.strip().lower()
+    if not name or "@" not in email:
+        raise HTTPException(status_code=400, detail="Enter a name and a valid email.")
+    if await find_portal_user(client_id, email):
+        raise HTTPException(status_code=409, detail=f"{email} already has access to {client['name']}'s portal.")
+    first = client["slug"] not in _portal_user_slugs
+    await create_portal_user(client_id, email, name)
+    await _reload_portal_users()
+    await _log(request, "Added client portal user", client_id=client_id, detail=f"{name} <{email}>")
+    if invite:
+        url = f"{BASE_URL or str(request.base_url).rstrip('/')}/portal/{client['slug']}"
+        try:
+            await alerts.send_email_to(
+                [email], f"Your access to {client['name']} lead reports",
+                f"Hi {name},\n\nTriple Take Marketing has given you access to {client['name']}'s lead reports: "
+                f"every call and message from Google Local Services Ads, with recordings, summaries and lead scores.\n\n"
+                f"To sign in, go to {url} and enter this email address ({email}). We'll email you a link "
+                f"that signs you in; there's no password to remember.\n\nTriple Take Marketing", alerts.client_sender())
+        except Exception as e:
+            logger.error(f"[portal] invite to {email} failed: {e}")
+            raise HTTPException(status_code=409, detail=f"Added {email}, but the invite email failed: {e}")
+    if first:
+        logger.info(f"[portal] {client['slug']}: first portal user added; shared password retired.")
+    return RedirectResponse("/admin/clients", status_code=302)
+
+
+@app.post("/admin/portal-users/{user_id}/active")
+async def admin_portal_user_active(request: Request, user_id: int, active: int = Form(...),
+                                   _csrf: None = Depends(_csrf_form)):
+    if not _is_admin(request):
+        return RedirectResponse("/admin/login", status_code=302)
+    user = await get_portal_user(user_id)
+    if not user:
+        raise HTTPException(status_code=404)
+    await update_portal_user(user_id, {"is_active": 1 if active else 0, "bump_session": True})
+    await _reload_portal_users()
+    await _log(request, "Restored client portal user" if active else "Removed client portal user",
+               client_id=user["client_id"], detail=f"{user['name']} <{user['email']}>")
+    return RedirectResponse("/admin/clients", status_code=302)
+
+
+@app.post("/admin/portal-users/{user_id}/signout")
+async def admin_portal_user_signout(request: Request, user_id: int, _csrf: None = Depends(_csrf_form)):
+    if not _is_admin(request):
+        return RedirectResponse("/admin/login", status_code=302)
+    user = await get_portal_user(user_id)
+    if not user:
+        raise HTTPException(status_code=404)
+    await update_portal_user(user_id, {"bump_session": True})
+    await _reload_portal_users()
+    await _log(request, "Signed client portal user out everywhere", client_id=user["client_id"],
+               detail=f"{user['name']} <{user['email']}>")
     return RedirectResponse("/admin/clients", status_code=302)
 
 
@@ -2339,13 +2463,114 @@ def _safe_portal_next(slug: str, nxt: str | None) -> str:
 @app.get("/portal/{slug}", response_class=HTMLResponse)
 async def portal_login_page(request: Request, slug: str, next: str = ""):
     client = await get_client_by_slug(slug)
-    if not client or not client.get("portal_password"):
+    if not client or not (client.get("portal_password") or slug in _portal_user_slugs):
         raise HTTPException(status_code=404, detail="Portal not found")
     dest = _safe_portal_next(slug, next)
     # Already logged in?
     if _portal_slug(request) == slug:
         return RedirectResponse(dest, status_code=302)
-    return templates.TemplateResponse(request, "portal_login.html", {"client": client, "next": dest})
+    return _portal_login_page(request, client, dest)
+
+
+def _portal_login_page(request: Request, client: dict, dest: str, mode: str | None = None,
+                       error: str | None = None, status_code: int = 200, **extra):
+    """mode: 'email' (ask for an email), 'password' (shared password), 'sent',
+    'confirm' (a link was opened: press to sign in), 'expired'."""
+    if mode is None:
+        mode = "email" if client["slug"] in _portal_user_slugs else "password"
+    return templates.TemplateResponse(request, "portal_login.html", {
+        "client": client, "next": dest, "mode": mode, "error": error, "link_minutes": PORTAL_LINK_MINUTES,
+        **extra}, status_code=status_code)
+
+
+_link_requests: dict[str, list[float]] = {}
+
+
+def _over_limit(key: str, limit: int, window: int = 900) -> bool:
+    """Simple in-memory rate limit: True if `key` was used `limit` times in `window` seconds."""
+    now = _time.time()
+    hits = [t for t in _link_requests.get(key, []) if now - t < window]
+    if len(hits) >= limit:
+        _link_requests[key] = hits
+        return True
+    hits.append(now)
+    _link_requests[key] = hits
+    return False
+
+
+def _hash_token(token: str) -> str:
+    import hashlib
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+@app.post("/portal/{slug}/link")
+async def portal_send_link(request: Request, slug: str, email: str = Form(...), next: str = Form(""),
+                           _csrf: None = Depends(_csrf_form)):
+    """Email a one-time sign-in link. Same answer whether or not the address has access."""
+    client = await get_client_by_slug(slug)
+    if not client or slug not in _portal_user_slugs:
+        raise HTTPException(status_code=404, detail="Portal not found")
+    dest = _safe_portal_next(slug, next)
+    email = email.strip().lower()
+    if _over_limit(f"ip:{_client_ip(request)}", 5) or _over_limit(f"email:{slug}:{email}", 3):
+        return _portal_login_page(request, client, dest, "email", status_code=429,
+                                  error="Too many sign-in emails requested. Try again in 15 minutes.")
+    user = await find_portal_user(client["id"], email)
+    if user and user["is_active"]:
+        token = _secrets.token_urlsafe(32)
+        await create_portal_login_link(_hash_token(token), user["id"], dest, PORTAL_LINK_MINUTES)
+        link = f"{BASE_URL or str(request.base_url).rstrip('/')}/portal/{slug}/auth?t={token}"
+        try:
+            await alerts.send_email_to(
+                [user["email"]], f"Your sign-in link for {client['name']} lead reports",
+                f"Hi {user['name']},\n\nHere is your sign-in link for {client['name']}'s lead reports:\n\n{link}\n\n"
+                f"It works once and expires in {PORTAL_LINK_MINUTES} minutes. If you didn't ask for it, "
+                f"you can ignore this email.\n\nTriple Take Marketing", alerts.client_sender())
+        except Exception as e:
+            logger.error(f"[portal] sign-in email to {user['email']} failed: {e}")
+    else:
+        logger.info(f"[portal] sign-in link requested for {email} on {slug}: no active portal user.")
+    return _portal_login_page(request, client, dest, "sent", email=email)
+
+
+@app.get("/portal/{slug}/auth", response_class=HTMLResponse)
+async def portal_link_landing(request: Request, slug: str, t: str = ""):
+    """The emailed link lands here. Signing in needs a button press, because email
+    security scanners open links on their own and would use up a one-time link."""
+    client = await get_client_by_slug(slug)
+    if not client:
+        raise HTTPException(status_code=404, detail="Portal not found")
+    dest = _safe_portal_next(slug, "")
+    link = await peek_portal_login_link(_hash_token(t)) if t else None
+    user = _portal_users.get(link["portal_user_id"]) if link else None
+    if not user or user["client_slug"] != slug:
+        return _portal_login_page(request, client, dest, "expired")
+    return _portal_login_page(request, client, link["next_path"] or dest, "confirm", token=t, user=user)
+
+
+@app.post("/portal/{slug}/auth")
+async def portal_link_sign_in(request: Request, slug: str, t: str = Form(...), _csrf: None = Depends(_csrf_form)):
+    client = await get_client_by_slug(slug)
+    if not client:
+        raise HTTPException(status_code=404, detail="Portal not found")
+    link = await consume_portal_login_link(_hash_token(t))
+    user = _portal_users.get(link["portal_user_id"]) if link else None
+    if not user or user["client_slug"] != slug:
+        return _portal_login_page(request, client, _safe_portal_next(slug, ""), "expired", status_code=400)
+    await touch_portal_login(user["id"])
+    await log_activity(None, f"{user['name']} ({client['name']})", "Signed in to the client portal",
+                       client_id=client["id"], detail=user["email"])
+    response = RedirectResponse(_safe_portal_next(slug, link["next_path"] or ""), status_code=302)
+    response.set_cookie("portal_session", _sign(f"pu:{user['id']}:{user['session_version']}"), httponly=True,
+                        samesite="lax", secure=_COOKIE_SECURE, max_age=86400 * 30)
+    return response
+
+
+@app.post("/portal/{slug}/logout")
+async def portal_logout(slug: str, _csrf: None = Depends(_csrf_form)):
+    response = RedirectResponse(f"/portal/{slug}", status_code=302)
+    response.delete_cookie("portal_session")
+    return response
 
 
 @app.post("/portal/{slug}/login")
@@ -2354,21 +2579,26 @@ async def portal_login(request: Request, slug: str, password: str = Form(...), n
     if not client or not client.get("portal_password"):
         raise HTTPException(status_code=404, detail="Portal not found")
     dest = _safe_portal_next(slug, next)
+    if slug in _portal_user_slugs:
+        return _portal_login_page(request, client, dest, "email", status_code=403,
+                                  error="This portal now uses email sign-in links. Enter your email below.")
     key = f"portal:{slug}:{_client_ip(request)}"
     locked = _login_lockout_remaining(key)
     if locked:
         return templates.TemplateResponse(
             request, "portal_login.html",
-            {"client": client, "next": dest, "error": f"Too many attempts. Try again in {locked // 60 + 1} minute(s)."},
+            {"client": client, "next": dest, "mode": "password",
+             "error": f"Too many attempts. Try again in {locked // 60 + 1} minute(s)."},
             status_code=429,
         )
     if bcrypt.checkpw(password.encode(), client["portal_password"].encode()):
         _clear_login_failures(key)
         response = RedirectResponse(dest, status_code=302)
-        response.set_cookie("portal_session", _sign(slug), httponly=True, samesite="lax", max_age=86400 * 30)
+        response.set_cookie("portal_session", _sign(slug), httponly=True, samesite="lax",
+                            secure=_COOKIE_SECURE, max_age=86400 * 30)
         return response
     _record_login_failure(key)
-    return templates.TemplateResponse(request, "portal_login.html", {"client": client, "next": dest, "error": "Incorrect password"}, status_code=401)
+    return _portal_login_page(request, client, dest, "password", error="Incorrect password", status_code=401)
 
 
 @app.get("/portal/{slug}/export/leads.csv")

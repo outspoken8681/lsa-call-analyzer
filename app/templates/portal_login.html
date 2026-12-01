@@ -54,10 +54,37 @@
     <div class="card">
       <div class="card-body p-4">
         <h5 class="fw-bold mb-1">{{ client.name }}</h5>
-        <p class="text-muted small mb-4">Enter your password to view call reports.</p>
         {% if error %}
         <div class="alert alert-danger py-2 small">{{ error }}</div>
         {% endif %}
+        {% if mode == 'sent' %}
+        <p class="small mb-3"><i class="bi bi-envelope-check me-1"></i>If <strong>{{ email }}</strong> has access to this portal,
+          a sign-in link is on its way. It works once and expires in {{ link_minutes }} minutes.</p>
+        <p class="small text-muted mb-0">No email after a few minutes? Check spam, or ask Triple Take to add you.
+          <a href="/portal/{{ client.slug }}">Try again</a></p>
+        {% elif mode == 'confirm' %}
+        <p class="small mb-3">Signing in as <strong>{{ user.name }}</strong> ({{ user.email }}).</p>
+        <form method="post" action="/portal/{{ client.slug }}/auth">
+          <input type="hidden" name="csrf_token">
+          <input type="hidden" name="t" value="{{ token }}">
+          <button type="submit" class="btn btn-primary w-100 fw-medium">Sign in <i class="bi bi-arrow-right ms-1"></i></button>
+        </form>
+        {% elif mode == 'expired' %}
+        <p class="small mb-3">That sign-in link has expired or was already used. Links work once, for {{ link_minutes }} minutes.</p>
+        <a href="/portal/{{ client.slug }}" class="btn btn-primary w-100 fw-medium">Email me a new link</a>
+        {% elif mode == 'email' %}
+        <p class="text-muted small mb-4">Enter your email and we'll send you a link to view your lead reports.</p>
+        <form method="post" action="/portal/{{ client.slug }}/link">
+          <input type="hidden" name="csrf_token">
+          <input type="hidden" name="next" value="{{ next or '' }}">
+          <div class="mb-3">
+            <label class="form-label small fw-medium">Email</label>
+            <input type="email" name="email" class="form-control" autocomplete="email" autofocus required>
+          </div>
+          <button type="submit" class="btn btn-primary w-100 fw-medium">Email me a sign-in link <i class="bi bi-arrow-right ms-1"></i></button>
+        </form>
+        {% else %}
+        <p class="text-muted small mb-4">Enter your password to view call reports.</p>
         <form method="post" action="/portal/{{ client.slug }}/login">
           <input type="hidden" name="csrf_token">
           <input type="hidden" name="next" value="{{ next or '' }}">
@@ -69,6 +96,7 @@
             View Reports <i class="bi bi-arrow-right ms-1"></i>
           </button>
         </form>
+        {% endif %}
       </div>
     </div>
   </div>

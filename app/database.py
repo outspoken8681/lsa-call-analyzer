@@ -198,6 +198,29 @@ CREATE TABLE IF NOT EXISTS activity_log (
     detail         TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_activity_log_at ON activity_log (at DESC);
+
+-- Client portal users: each signs in with a one-time link emailed to them.
+-- Once a client has one, its shared portal password stops working.
+CREATE TABLE IF NOT EXISTS portal_users (
+    id              SERIAL PRIMARY KEY,
+    client_id       INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    email           TEXT    NOT NULL,
+    name            TEXT    NOT NULL,
+    is_active       INTEGER NOT NULL DEFAULT 1,
+    session_version INTEGER NOT NULL DEFAULT 1,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_login_at   TIMESTAMPTZ,
+    UNIQUE (client_id, email)
+);
+
+-- One-time sign-in links (only a SHA-256 of the token is stored).
+CREATE TABLE IF NOT EXISTS portal_login_links (
+    token_hash      TEXT PRIMARY KEY,
+    portal_user_id  INTEGER NOT NULL REFERENCES portal_users(id) ON DELETE CASCADE,
+    next_path       TEXT,
+    expires_at      TIMESTAMPTZ NOT NULL,
+    used_at         TIMESTAMPTZ
+);
 """
 
 
@@ -843,3 +866,86 @@ async def get_client_setup_stats(since_call_date: str) -> dict[int, dict]:
                FROM leads GROUP BY client_id""",
             since_call_date)
         return {r["client_id"]: dict(r) for r in rows}
+
+
+
+# ── Client portal users ───────────────────────────────────────────────────────
+
+async def list_portal_users(client_id: Optional[int] = None) -> list[dict]:
+    """Portal users with their client's slug and name; all clients when client_id is None."""
+    async with _get_pool().acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT u.id, u.client_id, u.email, u.name, u.is_active, u.session_version,
+                      u.created_at, u.last_login_at, c.slug AS client_slug, c.name AS client_name
+               FROM portal_users u JOIN clients c ON c.id = u.client_id
+               WHERE ($1::int IS NULL OR u.client_id = $1)
+               ORDER BY u.is_active DESC, u.name""", client_id)
+        return [dict(r) for r in rows]
+
+
+async def get_portal_user(user_id: int) -> Optional[dict]:
+    rows = [u for u in await list_portal_users() if u["id"] == user_id]
+    return rows[0] if rows else None
+
+
+async def find_portal_user(client_id: int, email: str) -> Optional[dict]:
+    rows = [u for u in await list_portal_users(client_id) if u["email"] == email.strip().lower()]
+    return rows[0] if rows else None
+
+
+async def create_portal_user(client_id: int, email: str, name: str) -> int:
+    async with _get_pool().acquire() as conn:
+        return await conn.fetchval(
+            "INSERT INTO portal_users (client_id, email, name) VALUES ($1, lower($2), $3) RETURNING id",
+            client_id, email.strip(), name.strip())
+
+
+async def update_portal_user(user_id: int, updates: dict) -> None:
+    sets, vals = [], [user_id]
+    for k, v in updates.items():
+        if k == "bump_session" and v:
+            sets.append("session_version = session_version + 1")
+        elif k in ("name", "is_active"):
+            vals.append(v)
+            sets.append(f"{k} = ${len(vals)}")
+    if sets:
+        async with _get_pool().acquire() as conn:
+            await conn.execute(f"UPDATE portal_users SET {', '.join(sets)} WHERE id = $1", *vals)
+
+
+async def touch_portal_login(user_id: int) -> None:
+    async with _get_pool().acquire() as conn:
+        await conn.execute("UPDATE portal_users SET last_login_at = NOW() WHERE id = $1", user_id)
+
+
+async def create_portal_login_link(token_hash: str, user_id: int, next_path: str, minutes: int) -> None:
+    async with _get_pool().acquire() as conn:
+        await conn.execute(
+            """INSERT INTO portal_login_links (token_hash, portal_user_id, next_path, expires_at)
+               VALUES ($1, $2, $3, NOW() + make_interval(mins => $4))""",
+            token_hash, user_id, next_path, minutes)
+
+
+async def peek_portal_login_link(token_hash: str) -> Optional[dict]:
+    """The link if it is still usable (not used, not expired), without using it."""
+    async with _get_pool().acquire() as conn:
+        row = await conn.fetchrow(
+            """SELECT portal_user_id, next_path FROM portal_login_links
+               WHERE token_hash = $1 AND used_at IS NULL AND expires_at > NOW()""", token_hash)
+        return dict(row) if row else None
+
+
+async def consume_portal_login_link(token_hash: str) -> Optional[dict]:
+    """Use a link exactly once (atomic); None if missing, used or expired."""
+    async with _get_pool().acquire() as conn:
+        row = await conn.fetchrow(
+            """UPDATE portal_login_links SET used_at = NOW()
+               WHERE token_hash = $1 AND used_at IS NULL AND expires_at > NOW()
+               RETURNING portal_user_id, next_path""", token_hash)
+        return dict(row) if row else None
+
+
+async def delete_old_portal_login_links() -> int:
+    async with _get_pool().acquire() as conn:
+        res = await conn.execute("DELETE FROM portal_login_links WHERE expires_at < NOW() - INTERVAL '1 day'")
+        return int(res.split()[-1])
