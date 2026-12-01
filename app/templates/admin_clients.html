@@ -37,7 +37,7 @@
           <ol class="ps-3 mt-2 mb-0 text-muted">
             <li>In Google Ads, link the client's account under the manager account <span class="font-monospace">{{ manager_account }}</span> and have them accept.</li>
             <li>Add the client here with a short business description (it guides transcription and scoring).</li>
-            <li>Enter its Google Ads customer ID, or leave it blank to be matched from its leads.</li>
+            <li>Pick its account in the Google Ads account list (refreshes every 10 minutes).</li>
             <li>Run <strong>Scan All Accounts</strong> and check its leads come through analyzed.</li>
             <li>Generate a portal password and give it to the client by phone.</li>
           </ol>
@@ -53,7 +53,7 @@
             <input type="text" name="slug" id="new-client-slug" class="form-control form-control-sm" placeholder="morrison-hughes" required>
           </div>
           <div class="mb-2">
-            <label class="form-label small fw-medium">Lead List URL</label>
+            <label class="form-label small fw-medium">Google LSA inbox link <span class="text-muted fw-normal">(optional; used by the "Open Google LSA" buttons)</span></label>
             <input type="url" name="lead_list_url" class="form-control form-control-sm" placeholder="https://ads.google.com/localservices/inbox?cid=...">
           </div>
           <div class="mb-2">
@@ -61,8 +61,17 @@
             <input type="text" name="google_account_id" class="form-control form-control-sm" placeholder="e.g. 8461344803">
           </div>
           <div class="mb-2">
-            <label class="form-label small fw-medium">Google Ads Customer ID for API sync <span class="text-muted fw-normal">(optional — found automatically from the client's leads)</span></label>
-            <input type="text" name="ads_customer_id" class="form-control form-control-sm font-monospace" placeholder="e.g. 919-907-9117">
+            <label class="form-label small fw-medium">Google Ads account</label>
+            {% if ads_accounts %}
+            <select name="ads_customer_id" class="form-select form-select-sm">
+              <option value="">Choose the client's account…</option>
+              {% for a in ads_accounts %}<option value="{{ a.id }}">{{ a.label }}</option>{% endfor %}
+            </select>
+            <div class="form-text">Accounts linked under the manager account. Not listed? Link it in Google Ads first.</div>
+            {% else %}
+            <input type="text" name="ads_customer_id" class="form-control form-control-sm font-monospace" placeholder="Customer ID, e.g. 919-907-9117">
+            <div class="form-text">The account list couldn't be loaded; type the customer ID instead.</div>
+            {% endif %}
           </div>
           <div class="mb-2">
             <label class="form-label small fw-medium">Business Type <span class="text-muted fw-normal">(improves transcription)</span></label>
@@ -185,7 +194,7 @@
               <input type="text" name="slug" class="form-control form-control-sm" value="{{ client.slug }}" required>
             </div>
             <div class="col-12">
-              <label class="form-label small fw-medium">Lead List URL</label>
+              <label class="form-label small fw-medium">Google LSA inbox link <span class="text-muted fw-normal">(optional; used by the "Open Google LSA" buttons)</span></label>
               <input type="url" name="lead_list_url" class="form-control form-control-sm" value="{{ client.lead_list_url or '' }}">
             </div>
             <div class="col-sm-6">
@@ -194,10 +203,19 @@
                      value="{{ client.google_account_id or '' }}" placeholder="e.g. 8461344803">
             </div>
             <div class="col-12">
-              <label class="form-label small fw-medium">Google Ads Customer ID for API sync
-                <span class="text-muted fw-normal">(filled in automatically on the first sync by matching this client's lead IDs; blank = not matched yet, so the Local Services inbox is scraped)</span></label>
+              <label class="form-label small fw-medium">Google Ads account
+                <span class="text-muted fw-normal">(where this client's leads are read from)</span></label>
+              {% if ads_accounts %}
+              <select name="ads_customer_id" class="form-select form-select-sm">
+                <option value="">Not linked</option>
+                {% set cur = (client.ads_customer_id or '') | replace('-', '') %}
+                {% if cur and cur not in ads_account_names %}<option value="{{ cur }}" selected>{{ cur }} (not under the manager account)</option>{% endif %}
+                {% for a in ads_accounts %}<option value="{{ a.id }}" {% if a.id == cur %}selected{% endif %}>{{ a.label }}</option>{% endfor %}
+              </select>
+              {% else %}
               <input type="text" name="ads_customer_id" class="form-control form-control-sm font-monospace"
-                     value="{{ client.ads_customer_id or '' }}" placeholder="e.g. 9199079117 — leave blank to match automatically">
+                     value="{{ client.ads_customer_id or '' }}" placeholder="Customer ID, e.g. 919-907-9117">
+              {% endif %}
             </div>
             <div class="col-sm-6">
               <label class="form-label small fw-medium">Business Type <span class="text-muted fw-normal">(improves transcription accuracy)</span></label>

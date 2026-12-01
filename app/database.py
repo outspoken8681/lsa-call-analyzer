@@ -200,9 +200,6 @@ CREATE TABLE IF NOT EXISTS activity_log (
 CREATE INDEX IF NOT EXISTS idx_activity_log_at ON activity_log (at DESC);
 """
 
-# Key under which the Google/Playwright auth state JSON is stored.
-AUTH_STATE_KEY = "google_auth_state"
-
 
 # ── Client CRUD ───────────────────────────────────────────────────────────────
 
@@ -597,17 +594,6 @@ async def get_setting_updated_at(key: str) -> Optional[str]:
         val = await conn.fetchval("SELECT updated_at FROM app_settings WHERE key = $1", key)
         return val.isoformat() if val else None
 
-
-async def save_auth_state(json_text: str) -> None:
-    """Persist the Google/Playwright auth-state JSON so it survives redeploys."""
-    await set_setting(AUTH_STATE_KEY, json_text)
-
-
-async def load_auth_state() -> Optional[str]:
-    return await get_setting(AUTH_STATE_KEY)
-
-
-# ── Agency dashboard aggregates ───────────────────────────────────────────────
 
 async def get_agency_stats(d7: str, d30: str, d14: str) -> dict[int, dict]:
     """

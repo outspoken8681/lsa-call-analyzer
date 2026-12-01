@@ -1,98 +1,57 @@
 # LSA Call Analyzer
 
-Pulls call recordings from Google Local Services Ads, transcribes them with OpenAI gpt-transcribe, and analyzes each call with Claude — all in a self-hosted web dashboard.
+Triple Take Marketing's dashboard for Google Local Services Ads leads. It pulls each client's leads, call recordings and message threads from the Google Ads API, transcribes calls with OpenAI `gpt-transcribe`, scores and summarizes every lead with OpenAI `gpt-4o-mini`, flags spam, and shows the results to the team and to each client through a portal.
+
+Production runs on Railway at `lsa.tripletakemarketing.com` (behind Cloudflare) and deploys automatically from `main`.
 
 ## What it does
 
-- Logs into your Google LSA account via Playwright (you sign in once in a real browser window; the session is saved)
-- Navigates each lead detail page, intercepts the embedded MP3 audio, and downloads it
-- Transcribes the audio with OpenAI gpt-transcribe
-- Sends the transcript to Claude for structured analysis:
-  - Was the call answered?
-  - Lead qualification score (1–5)
-  - Caller sentiment (positive / neutral / negative)
-  - Call summary
-  - Follow-up actions needed
-  - Service type requested
+- **Sync:** every 2 hours, 8 AM to 8 PM Eastern, reads each active client's leads from the Google Ads API through Triple Take's manager account.
+- **Transcribe and analyze:** phone leads are transcribed and labeled receptionist/caller; every lead gets a 1 to 5 score, a summary, the service requested and a spam likelihood.
+- **Spam checks:** combines the AI read of the conversation, IPQS phone reputation and repeat callers across clients.
+- **Rate in Google:** the team can send Google's "Rate this lead" survey from the lead page, pre-filled from the analysis.
+- **Client portal:** each client sees only its own leads.
+- **Alerts:** emails the team when OpenAI refuses work, leads get stuck, a sync fails or an account goes quiet.
+- **Retention:** personal data is removed 13 months after a call; offboarded clients are deleted after 30 days.
 
-## Quick start
-
-### 1. Install dependencies
+## Run it locally
 
 ```bash
-cd lsa-call-analyzer
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-playwright install chromium
-```
-
-### 2. Configure environment
-
-```bash
-cp .env.example .env
-# Edit .env and add your API keys
-```
-
-Required keys in `.env`:
-```
-OPENAI_API_KEY=sk-...
-ANTHROPIC_API_KEY=sk-ant-...
-```
-
-### 3. Run the server
-
-```bash
+cp .env.example .env   # fill in the values
 uvicorn app.main:app --reload --port 8000
 ```
 
-Open http://localhost:8000
-
-### 4. Connect your Google account
-
-Click **Connect Google Account** in the dashboard. A real browser window opens — sign in to your Google account, navigate to the LSA lead list until it's fully loaded, then press **Enter** in the terminal. Your session is saved to `auth.json` for future runs.
-
-### 5. Sync leads
-
-Click **Sync Leads**. The app scrapes your lead list, downloads audio for each call, transcribes it, and analyzes it in the background. Refresh the dashboard after a minute to see results.
-
----
-
-## Notes on the Google LSA scraper
-
-The scraper uses two techniques to find the audio URL on each lead page:
-
-1. **Network interception** — intercepts all requests made while the page loads and captures any that look like audio (`.mp3`, `audio/`, `recording`, etc.)
-2. **DOM inspection** — searches `<audio>` elements and the raw page HTML for audio URLs
-
-If the scraper can't find audio on a lead, it's likely because:
-- Google changed their page structure (update selectors in `app/scraper.py`)
-- The call was not recorded (very short calls sometimes aren't)
-- Your session expired — reconnect via the dashboard
+Keep `SYNC_ENABLED=false` locally so a local copy never syncs alongside production. Note that `.env` may point at the production database: there is no separate test database yet.
 
 ## Project structure
 
 ```
 app/
-  main.py          FastAPI routes and background task orchestration
-  scraper.py       Playwright-based Google LSA scraper
-  transcriber.py   OpenAI gpt-transcribe transcription
-  analyzer.py      Anthropic Claude analysis
-  database.py      SQLite storage
-  templates/       Jinja2 + Bootstrap 5 dashboard
-audio/             Downloaded call recordings (gitignored)
-auth.json          Saved Google session (gitignored)
-lsa.db             SQLite database (gitignored)
+  main.py           FastAPI routes, scheduler, sync pipeline, admin and portal pages
+  ads_api.py        Google Ads API: leads, recordings, metrics, lead ratings
+  transcriber.py    OpenAI gpt-transcribe + receptionist/caller labeling
+  analyzer.py       OpenAI gpt-4o-mini lead analysis
+  phone_lookup.py   IPQS caller reputation
+  lead_feedback.py  "Rate this lead" answers and suggestions
+  alerts.py         Problem checks and alert emails (Postmark)
+  retention.py      13-month retention and offboarding deletion
+  r2.py             Cloudflare R2 recording storage
+  webhook.py        Per-client CRM webhook
+  database.py       PostgreSQL (asyncpg)
+  templates/        Jinja2 + Bootstrap 5 pages
+scripts/
+  seed_demo_account.py   Builds the synthetic demo client
 ```
 
-## API endpoints
+## Deploying
 
-| Method | Path | Description |
-|--------|------|-------------|
-| GET | `/` | Dashboard |
-| GET | `/leads/{id}` | Lead detail |
-| POST | `/auth/login` | Open browser for Google login |
-| GET | `/auth/status` | Check if authenticated |
-| POST | `/scrape` | Scrape + process all new leads |
-| POST | `/leads/{id}/process` | Run full pipeline for one lead |
-| POST | `/leads/{id}/reanalyze` | Re-run Claude analysis only |
+Push to `main`; Railway builds the Dockerfile. A failed build leaves the previous version running without any visible error, so check the deploy:
+
+```bash
+railway deployment list --service lsa-call-analyzer
+```
+
+Railway blocks outbound SMTP on non-Pro plans, so all email goes through Postmark's HTTPS API. Cloudflare replaces 502/503/504 responses with its own error page, so handlers return 4xx for errors the user should see.

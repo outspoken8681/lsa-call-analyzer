@@ -361,6 +361,37 @@ async def manager_accounts() -> list[str]:
     return _accounts["ids"]
 
 
+_account_names: dict = {"rows": None, "at": 0.0}
+
+
+async def manager_account_choices(force: bool = False) -> list[dict]:
+    """[{id, name}] for every enabled, non-manager account under the manager,
+    sorted by name (cached 10 min). For picking a client's account on the
+    Clients page. [] when the API isn't configured or the call fails."""
+    login = normalize_customer_id(_env("GOOGLE_ADS_LOGIN_CUSTOMER_ID"))
+    if not login or not enabled():
+        return []
+    if force or _account_names["rows"] is None or time.time() - _account_names["at"] > 600:
+        try:
+            rows = await search(login, """
+                SELECT customer_client.id, customer_client.descriptive_name FROM customer_client
+                WHERE customer_client.manager = false AND customer_client.status = 'ENABLED'""")
+        except AdsApiError as e:
+            logger.warning(f"Could not list manager accounts: {e}")
+            return _account_names["rows"] or []
+        _account_names["rows"] = sorted(
+            ({"id": str(r["customerClient"]["id"]),
+              "name": (r["customerClient"].get("descriptiveName") or "").strip() or "(no name)"} for r in rows),
+            key=lambda a: a["name"].lower())
+        _account_names["at"] = time.time()
+    return _account_names["rows"]
+
+
+def format_customer_id(cid: str | None) -> str:
+    d = normalize_customer_id(cid) or ""
+    return f"{d[:3]}-{d[3:6]}-{d[6:]}" if len(d) == 10 else d
+
+
 async def find_customer_for_leads(lead_ids: list[str]) -> Optional[str]:
     """
     The Google Ads account whose Local Services leads include these lead ids

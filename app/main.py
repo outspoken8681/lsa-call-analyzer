@@ -55,10 +55,7 @@ from app.database import (
     get_agency_stats,
     get_max_lead_date,
     shift_client_dates,
-    AUTH_STATE_KEY,
     init_db,
-    load_auth_state,
-    save_auth_state,
     update_client,
     update_lead,
     update_webhook_delivery,
@@ -76,7 +73,6 @@ from app.database import (
     list_activity,
 )
 from app.webhook import deliver as webhook_deliver
-from app.scraper import ensure_auth, open_login_browser, confirm_login, scrape_lead_audio, scrape_all_leads, run_diagnostics, get_lead_list, scrape_impressions_for_date, scrape_account_summary, AUTH_STATE_PATH
 from app.phone_lookup import lookup_phone_reputation, normalize_phone, to_json as phone_lookup_to_json
 from app import ads_api
 from app import lead_feedback
@@ -99,9 +95,6 @@ SECRET_KEY = os.getenv("SECRET_KEY", "change-me")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 BASE_URL = os.getenv("BASE_URL", "").rstrip("/")
 SYNC_ENABLED = os.getenv("SYNC_ENABLED", "false").lower() == "true"
-# Bearer token the local push_google_auth script uses to upload a fresh Google
-# session. Defaults to ADMIN_PASSWORD so there's nothing extra to configure.
-AUTH_UPLOAD_TOKEN = os.getenv("AUTH_UPLOAD_TOKEN", "") or ADMIN_PASSWORD
 _signer = URLSafeTimedSerializer(SECRET_KEY)
 
 # Pre-hash admin password at startup
@@ -285,17 +278,14 @@ _scheduler = AsyncIOScheduler()
 
 
 async def _scheduled_sync():
-    """Triggered automatically 3× per day — syncs all clients that have a lead list URL."""
+    """Every 2 hours, 8 AM–8 PM Eastern: syncs every active client from the Google Ads API."""
     if _scan_state["running"]:
         logger.info("[scheduler] Auto-sync skipped — scan already in progress.")
         return
     if not SYNC_ENABLED:
         return
-    browser_auth = await ensure_auth()
-    if not browser_auth:
-        logger.info("[scheduler] Not authenticated with Google — inbox-scraped clients skipped.")
     clients = await get_all_clients()
-    eligible = [c for c in clients if _can_sync(c, browser_auth)]
+    eligible = [c for c in clients if _can_sync(c)]
     if not eligible:
         logger.info("[scheduler] Auto-sync skipped — no clients configured.")
         return
@@ -329,22 +319,6 @@ async def _run_alert_checks() -> None:
 async def lifespan(app: FastAPI):
     await init_db()
     await _reload_admin_users()
-
-    # Restore Google auth state. Railway's disk is ephemeral, so the durable copy
-    # lives in the DB (uploaded via the local push_google_auth script). Prefer that;
-    # fall back to the PLAYWRIGHT_AUTH_B64 env var only for first-time bootstrap.
-    _auth_path = Path(os.getenv("AUTH_STATE_PATH", "auth.json"))
-    _auth_path.parent.mkdir(parents=True, exist_ok=True)
-    _db_auth = await load_auth_state()
-    if _db_auth:
-        _auth_path.write_text(_db_auth)
-        logger.info("[auth] Google auth state restored from database.")
-    else:
-        _auth_b64 = os.getenv("PLAYWRIGHT_AUTH_B64", "").strip()
-        if _auth_b64:
-            import base64 as _b64
-            _auth_path.write_bytes(_b64.b64decode(_auth_b64))
-            logger.info("[auth] Google auth state restored from PLAYWRIGHT_AUTH_B64 (env bootstrap).")
 
     # Webhook retry checker — always active (works on Railway and locally)
     _scheduler.add_job(
@@ -802,7 +776,8 @@ async def _process_lead(client_id: int, lead_id: str):
                 scrape_result = {"scrape_status": "failed", "error_message": str(e)[:300]}
             scrape_result.pop("id", None)
         else:
-            scrape_result = await scrape_lead_audio(client, lead_id, lead.get("lead_url", ""))
+            scrape_result = {"scrape_status": "failed",
+                             "error_message": "Client isn't linked to Google Ads: set its Google Ads account on the Clients page."}
         await update_lead(client_id, lead_id, scrape_result)
         if scrape_result.get("scrape_status") != "completed":
             return
@@ -866,18 +841,17 @@ async def _persist_and_process_lead(client_id: int, lead: dict) -> None:
 def _uses_ads_api(client: dict) -> bool:
     """A client syncs from the Google Ads API once its Ads customer id is known.
     The API serves leads whether or not Google has moved the account to
-    pay-per-lead yet, so this is the normal path; the inbox scraper is the
-    fallback for a client whose account can't be matched."""
+    pay-per-lead yet, so it is the only path (the browser inbox scraper was
+    retired in Dec 2026)."""
     return bool(ads_api.normalize_customer_id(client.get("ads_customer_id")))
 
 
-def _can_sync(client: dict, browser_auth: bool) -> bool:
+def _can_sync(client: dict) -> bool:
+    """Active, real clients sync from the Google Ads API. A client without an Ads
+    customer id is still tried: it may be matched from its existing leads."""
     if client.get("is_demo") or not client.get("is_active", 1) or client.get("offboarded_at"):
         return False
-    if _uses_ads_api(client):
-        return ads_api.enabled()
-    # Unmatched: either the API match succeeds at sync time, or it scrapes.
-    return bool(client.get("lead_list_url")) and (browser_auth or ads_api.enabled())
+    return ads_api.enabled()
 
 
 # client_id → time of the last failed match, so a client whose leads aren't in
@@ -907,7 +881,7 @@ async def _try_match_ads_account(client: dict) -> bool:
     if not cid:
         _ads_match_misses[client["id"]] = _time.time()
         logger.info(f"[{client['slug']}] No Google Ads account holds this client's leads"
-                    f"{'' if ids else ' (no leads stored yet)'} — staying on the inbox scraper.")
+                    f"{'' if ids else ' (no leads stored yet)'}; pick its account on the Clients page.")
         return False
     await update_client(client["id"], {"ads_customer_id": cid})
     client["ads_customer_id"] = cid
@@ -1024,74 +998,13 @@ async def _finish_sync(client: dict, new_leads: int) -> None:
 
 
 async def _scrape_and_process_all(client: dict, max_leads: int = 50):
-    """Sync a client's leads (Google Ads API when matched, else the inbox
-    scraper), then transcribe + analyze."""
+    """Sync a client's leads from the Google Ads API, then transcribe + analyze.
+    (Name kept from the inbox-scraper days; that path was retired in Dec 2026.)"""
     if await _try_match_ads_account(client):
         return await _sync_via_ads_api(client, max_leads=max_leads)
-    if not await ensure_auth():
-        logger.info(f"[{client['slug']}] Skipped — no Google Ads match and the browser login has expired.")
-        await alerts.note_sync_error(client, "Not synced: the account isn't matched to Google Ads (link it under the "
-                                             "manager account or set its Ads customer id) and the Google browser login "
-                                             "for the inbox scraper has expired.")
-        return
-    client_id = client["id"]
-    count_before = await get_leads_count(client_id)
-
-    # ── Step 1: Quick table read — surface all leads as Pending immediately ──
-    logger.info(f"[{client['slug']}] Reading lead list for quick preview...")
-    try:
-        basic_leads = await get_lead_list(client)
-    except Exception as e:
-        logger.warning(f"[{client['slug']}] Quick lead list read failed ({e}), continuing to full scrape anyway.")
-        basic_leads = []
-
-    for lead in basic_leads[:max_leads]:
-        existing = await get_lead(client_id, lead["id"])
-        if not existing:
-            # New lead — save immediately so it shows in the UI as Pending
-            await upsert_lead(client_id, lead)
-            logger.info(f"[{client['slug']}] New lead queued: {lead['id']}")
-
-    # ── Step 2: Full scrape — visits each lead's detail page + downloads audio ──
-    # Build set of message leads already fully processed so scraper can skip them
-    all_existing = await get_all_leads(client_id, limit=500, offset=0)
-    done_message_ids = {
-        str(l["id"]) for l in all_existing
-        if l.get("lead_type") == "message"
-        and l.get("analysis_status") == "completed"
-        and l.get("transcript")
-    }
-    # Phone leads already fully processed — audio is in R2, so skip re-scrape
-    # (re-scraping would reset their statuses and can fail, wiping a good lead).
-    done_phone_ids = {
-        str(l["id"]) for l in all_existing
-        if l.get("lead_type") != "message"
-        and l.get("analysis_status") == "completed"
-        and l.get("transcript")
-    }
-    logger.info(f"[{client['slug']}] Starting full scrape (max {max_leads})...")
-
-    async def _persist_and_process(lead: dict) -> None:
-        await _persist_and_process_lead(client_id, lead)
-
-    try:
-        await scrape_all_leads(client, max_leads=max_leads,
-                               skip_message_ids=done_message_ids,
-                               skip_phone_ids=done_phone_ids,
-                               on_lead=_persist_and_process)
-    except RuntimeError as e:
-        logger.error(f"Scrape failed: {e}")
-        await alerts.note_sync_error(client, f"Inbox scrape failed: {e}")
-        return
-    except Exception as e:
-        # A mid-scrape crash no longer loses work — leads were persisted as they came.
-        logger.exception(f"[{client['slug']}] Scrape ended early: {e}")
-
-    count_after = await get_leads_count(client_id)
-    new_leads = max(0, count_after - count_before)
-    logger.info(f"[{client['slug']}] Full scrape complete. {new_leads} new lead(s).")
-    await alerts.clear_sync_error(client)
-    await _finish_sync(client, new_leads)
+    logger.info(f"[{client['slug']}] Skipped: not linked to a Google Ads account.")
+    await alerts.note_sync_error(client, "Not synced: the client isn't linked to a Google Ads account. Link its "
+                                         "account under the manager account, then pick it on the Clients page.")
 
 
 async def _capture_impressions(client: dict, target_date) -> None:
@@ -1111,15 +1024,6 @@ async def _capture_impressions(client: dict, target_date) -> None:
         except Exception as e:
             logger.warning(f"[{client['slug']}] API impressions capture failed: {e}")
         return
-    if not client.get("lead_list_url"):
-        return
-    try:
-        imp = await scrape_impressions_for_date(client, target_date)
-        if imp is not None:
-            await upsert_daily_metric(client["id"], target_date.isoformat(), imp)
-            logger.info(f"[{client['slug']}] Stored impressions {imp} for {target_date}.")
-    except Exception as e:
-        logger.warning(f"[{client['slug']}] Impressions capture failed for {target_date}: {e}")
 
 
 async def _capture_account_summary(client: dict) -> None:
@@ -1140,20 +1044,6 @@ async def _capture_account_summary(client: dict) -> None:
         except Exception as e:
             logger.warning(f"[{client['slug']}] API account-summary capture failed: {e}")
         return
-    if not client.get("lead_list_url"):
-        return
-    try:
-        summary = await scrape_account_summary(client)
-        if summary and (summary.get("spend") is not None or summary.get("leads") is not None):
-            await update_client(client["id"], {
-                "r30_spend": summary.get("spend"),
-                "r30_leads": summary.get("leads"),
-                "r30_updated_at": _datetime.now(_EASTERN).strftime("%Y-%m-%dT%H:%M:%S"),
-            })
-            logger.info(f"[{client['slug']}] Stored 30-day summary: "
-                        f"spend={summary.get('spend')} leads={summary.get('leads')}.")
-    except Exception as e:
-        logger.warning(f"[{client['slug']}] Account-summary capture failed: {e}")
 
 
 async def _transcribe_and_analyze(client_id: int, lead_id: str):
@@ -1641,8 +1531,8 @@ def _setup_checklist(client: dict, stats: dict, manager: str) -> list[dict] | No
     analyzed, stuck = stats.get("analyzed", 0), stats.get("unfinished_recent", 0)
     return [
         {"label": "Linked to Google Ads", "done": bool(ads_api.normalize_customer_id(client.get("ads_customer_id"))),
-         "hint": f"Link the client's account under the manager account {manager} in Google Ads, then enter its "
-                 f"customer ID below (or leave it blank to be matched from the client's leads)."},
+         "hint": f"Link the client's account under the manager account {manager} in Google Ads, then pick it "
+                 f"in the Google Ads account list below."},
         {"label": "Business type described", "done": bool((client.get("business_type") or "").strip()),
          "hint": "Describe the business below, e.g. \"Roofing and siding contractor\"; it guides transcription and lead scoring."},
         {"label": "Synced in the last day", "done": fresh,
@@ -1675,8 +1565,12 @@ async def admin_clients(request: Request):
     manager = _manager_account_id()
     setup = {c["id"]: _setup_checklist(c, stats.get(c["id"], {}), manager) for c in ctx["all_clients"]}
     gaps = [c["name"] for c in ctx["all_clients"] if setup.get(c["id"]) and not all(i["done"] for i in setup[c["id"]])]
+    accounts = await ads_api.manager_account_choices()
+    for a in accounts:
+        a["label"] = f"{a['name']} ({ads_api.format_customer_id(a['id'])})"
     return templates.TemplateResponse(request, "admin_clients.html", {
-        **ctx, "setup": setup, "setup_gaps": gaps, "manager_account": manager})
+        **ctx, "setup": setup, "setup_gaps": gaps, "manager_account": manager,
+        "ads_accounts": accounts, "ads_account_names": {a["id"]: a["name"] for a in accounts}})
 
 
 @app.post("/admin/clients")
@@ -1955,13 +1849,10 @@ async def scan_all_clients(request: Request, background_tasks: BackgroundTasks, 
         raise HTTPException(status_code=403)
     if _scan_state["running"]:
         raise HTTPException(status_code=409, detail="Scan already in progress.")
-    browser_auth = await ensure_auth()
     clients = await get_all_clients()
-    eligible = [c for c in clients if _can_sync(c, browser_auth)]
-    if not eligible and not browser_auth:
-        raise HTTPException(status_code=401, detail="Not authenticated with Google.")
+    eligible = [c for c in clients if _can_sync(c)]
     if not eligible:
-        raise HTTPException(status_code=400, detail="No clients have a lead list URL configured.")
+        raise HTTPException(status_code=400, detail="No active clients to sync, or the Google Ads API isn't configured.")
     background_tasks.add_task(_scan_all_clients_task, eligible)
     await _log(request, "Started Scan All", detail=f"{len(eligible)} client(s)")
     return {"message": f"Scanning {len(eligible)} client(s) in background.", "total": len(eligible)}
@@ -2071,7 +1962,7 @@ async def dashboard(request: Request, page: int = 1):
     total = await get_leads_count(client_id,
                                   filter_answered=filter_answered,
                                   filter_charged=filter_charged, search=search)
-    is_authenticated = await ensure_auth()
+    is_authenticated = ads_api.enabled()   # template: can this app sync at all
     chart_leads_json, chart_days_json, has_impressions = await _get_week_chart_data(client_id)
     failed_webhooks = await get_failed_webhook_count(client_id)
     notes = await get_account_notes(client_id)
@@ -2134,86 +2025,6 @@ async def lead_detail(request: Request, lead_id: str):
     })
 
 
-# ── Admin: auth flow ──────────────────────────────────────────────────────────
-
-def _is_headless_server() -> bool:
-    """True when running where no GUI browser can open (e.g. Railway)."""
-    # A real desktop has DISPLAY (Linux) or is macOS/Windows. Railway has neither.
-    return os.name == "posix" and not os.environ.get("DISPLAY") and sys.platform == "linux"
-
-
-@app.post("/auth/login")
-async def trigger_login(request: Request, background_tasks: BackgroundTasks, _csrf: None = Depends(_csrf_header)):
-    if not _is_admin(request):
-        raise HTTPException(status_code=403)
-    # The visible-browser login only works on a machine with a display. On the
-    # hosted server there is no screen, so explain the real procedure instead of
-    # pretending a window opened.
-    if _is_headless_server():
-        return JSONResponse({
-            "message": (
-                "This server has no display, so a Google login window can't open here. "
-                "Run the local auth tool on your computer instead:  "
-                "python scripts/push_google_auth.py — it opens Chromium, you log in, "
-                "and it pushes the session straight to this app."
-            ),
-        }, status_code=409)
-    background_tasks.add_task(open_login_browser)
-    return JSONResponse({"message": "Browser opening — log in to Google, navigate to the account picker, then click Confirm."})
-
-
-@app.post("/auth/confirm")
-async def confirm_auth(request: Request, _csrf: None = Depends(_csrf_header)):
-    if not _is_admin(request):
-        raise HTTPException(status_code=403)
-    result = await confirm_login()
-    # Persist whatever was just captured so it survives redeploys.
-    if result.get("success"):
-        try:
-            await save_auth_state(Path(AUTH_STATE_PATH).read_text())
-        except Exception as e:
-            logger.warning(f"[auth] Could not persist auth state to DB: {e}")
-    return JSONResponse(result)
-
-
-@app.post("/auth/upload")
-async def upload_auth(request: Request):
-    """
-    Accept a Google/Playwright auth-state JSON and install it (file + DB).
-    Authenticated by a bearer token, so the local push_google_auth script can
-    call it directly — no browser session or CSRF needed.
-    """
-    token = (request.headers.get("authorization", "") or "").removeprefix("Bearer ").strip()
-    if not AUTH_UPLOAD_TOKEN or not _hmac.compare_digest(token, AUTH_UPLOAD_TOKEN):
-        raise HTTPException(status_code=403, detail="Invalid or missing upload token.")
-    raw = await request.body()
-    try:
-        data = json.loads(raw)
-    except Exception:
-        raise HTTPException(status_code=400, detail="Body must be valid auth-state JSON.")
-    if not isinstance(data, dict) or "cookies" not in data:
-        raise HTTPException(status_code=400, detail="JSON missing 'cookies' — not a valid auth state.")
-
-    text = json.dumps(data)
-    Path(AUTH_STATE_PATH).parent.mkdir(parents=True, exist_ok=True)
-    Path(AUTH_STATE_PATH).write_text(text)
-    await save_auth_state(text)
-    ok = await ensure_auth()
-    logger.info(f"[auth] Auth state uploaded via /auth/upload (cookies={len(data.get('cookies', []))}).")
-    return {"success": ok, "cookies": len(data.get("cookies", [])), "authenticated": ok}
-
-
-@app.get("/auth/status")
-async def auth_status(request: Request):
-    if not _is_admin(request):
-        raise HTTPException(status_code=403)
-    return {
-        "authenticated": await ensure_auth(),
-        "last_updated": await get_setting_updated_at(AUTH_STATE_KEY),
-        "headless_server": _is_headless_server(),
-    }
-
-
 # ── Admin: scrape + pipeline ──────────────────────────────────────────────────
 
 @app.post("/scrape")
@@ -2224,17 +2035,12 @@ async def trigger_scrape(request: Request, background_tasks: BackgroundTasks, ma
     client = ctx["current_client"]
     if not client:
         raise HTTPException(status_code=400, detail="No client selected.")
-    if _uses_ads_api(client):
-        if not ads_api.enabled():
-            raise HTTPException(status_code=400, detail="Google Ads API credentials are not configured on the server.")
-    elif not client.get("lead_list_url"):
-        raise HTTPException(status_code=400, detail="Client has no lead list URL configured.")
-    elif not ads_api.enabled() and not await ensure_auth():
-        raise HTTPException(status_code=401, detail="Not authenticated.")
+    if not ads_api.enabled():
+        raise HTTPException(status_code=400, detail="Google Ads API credentials are not configured on the server.")
     if client.get("is_demo"):
         raise HTTPException(status_code=400, detail="This is a demo account — nothing to sync.")
     background_tasks.add_task(_scrape_and_process_all, client, max_leads)
-    return {"message": f"Scraping up to {max_leads} leads for {client['name']} in background."}
+    return {"message": f"Syncing up to {max_leads} leads for {client['name']} in the background."}
 
 
 @app.post("/leads/backfill-names")
@@ -2677,41 +2483,13 @@ async def portal_audio(request: Request, slug: str, lead_id: str, download: bool
     raise HTTPException(status_code=404, detail="Audio not found")
 
 
-# ── Debug ─────────────────────────────────────────────────────────────────────
-
-@app.get("/debug/page")
-async def debug_page(request: Request):
-    if not _is_admin(request):
-        raise HTTPException(status_code=403)
-    if not await ensure_auth():
-        raise HTTPException(status_code=401, detail="Not authenticated.")
-    ctx = await _admin_context(request)
-    client = ctx["current_client"]
-    url = client["lead_list_url"] if client and client.get("lead_list_url") else "https://ads.google.com/localservices/accountpicker"
-    result = await run_diagnostics(url)
-    return JSONResponse(result)
-
-
-@app.get("/debug/screenshot")
-async def debug_screenshot(request: Request, lead_id: str = None):
-    if not _is_admin(request):
-        raise HTTPException(status_code=403)
-    # Guard against path traversal — lead IDs are numeric strings
-    if lead_id and not lead_id.isalnum():
-        raise HTTPException(status_code=400, detail="Invalid lead_id")
-    path = Path(f"debug_lead_{lead_id}.png") if lead_id else Path("debug_screenshot.png")
-    if not path.exists():
-        raise HTTPException(status_code=404, detail=f"No screenshot at {path}")
-    return FileResponse(path, media_type="image/png")
-
-
 @app.get("/admin/status")
 async def admin_status(request: Request):
     """Operational snapshot — confirms whether auto-sync and Google auth are live."""
     if not _is_admin(request):
         raise HTTPException(status_code=403)
 
-    google_ok = await ensure_auth()
+    google_ok = ads_api.enabled()
 
     # Next scheduled auto-sync run times (only present when SYNC_ENABLED)
     next_runs = []
@@ -2727,7 +2505,7 @@ async def admin_status(request: Request):
         {
             "name":            c["name"],
             "slug":            c["slug"],
-            "auto_sync_eligible": bool(c.get("lead_list_url")),
+            "auto_sync_eligible": _can_sync(c),
             "last_synced_at":  c.get("last_synced_at"),
             "last_sync_new_leads": c.get("last_sync_new_leads"),
             "webhook_configured": bool((c.get("webhook_url") or "").strip()),
@@ -2739,7 +2517,7 @@ async def admin_status(request: Request):
     import time as _t
     return {
         "sync_enabled":          SYNC_ENABLED,
-        "google_authenticated":  google_ok,
+        "google_ads_api":        google_ok,
         "auto_sync_active":      SYNC_ENABLED and google_ok,
         "next_auto_sync_runs":   next_runs,
         "scan_in_progress":      _scan_state["running"],

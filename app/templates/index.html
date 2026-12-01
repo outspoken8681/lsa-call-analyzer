@@ -13,18 +13,11 @@
   {% endif %}
   {% if not portal_mode and sync_enabled %}
     {% if is_authenticated %}
-      <span class="badge bg-success status-pill"><i class="bi bi-check-circle me-1"></i>Connected to Google</span>
       <button class="btn btn-sm btn-light" onclick="triggerScrape()">
         <i class="bi bi-arrow-clockwise me-1"></i>Sync Leads
       </button>
     {% else %}
-      <span class="badge bg-warning text-dark status-pill"><i class="bi bi-exclamation-circle me-1"></i>Not authenticated</span>
-      <button class="btn btn-sm btn-light" id="btn-connect" onclick="triggerLogin()">
-        <i class="bi bi-google me-1"></i>Connect Google Account
-      </button>
-      <button class="btn btn-sm btn-success d-none" id="btn-confirm" onclick="confirmLogin()">
-        <i class="bi bi-check-lg me-1"></i>Confirm — I'm on the right account
-      </button>
+      <span class="badge bg-warning text-dark status-pill"><i class="bi bi-exclamation-circle me-1"></i>Google Ads API not configured</span>
     {% endif %}
   {% endif %}
 {% endblock %}
@@ -170,11 +163,7 @@
     <i class="bi bi-telephone-x display-4 d-block mb-3"></i>
     <p class="mb-2 fs-5">No leads yet.</p>
     {% if not portal_mode %}
-      {% if is_authenticated %}
-        <p>Click <strong>Sync Leads</strong> to pull your calls from Google Local Services Ads.</p>
-      {% else %}
-        <p>Click <strong>Connect Google Account</strong> to get started.</p>
-      {% endif %}
+      <p>Click <strong>Sync Leads</strong> to pull this client's leads from Google Ads, or check its setup on the Clients page.</p>
     {% endif %}
   </div>
 </div>
@@ -674,31 +663,6 @@ function showToast(msg, type = 'primary') {
 }
 
 {% if not portal_mode %}
-async function triggerLogin() {
-  const res = await fetch('/auth/login', { method: 'POST', headers: csrfHeaders() });
-  const data = await res.json();
-  if (!res.ok) {
-    // Headless server (e.g. production): a browser can't open here. Show the
-    // instructions and keep the Connect button as-is.
-    showToast(data.message || 'Could not start browser login.', 'warning');
-    return;
-  }
-  showToast(data.message, 'warning');
-  document.getElementById('btn-connect').classList.add('d-none');
-  document.getElementById('btn-confirm').classList.remove('d-none');
-}
-
-async function confirmLogin() {
-  const res = await fetch('/auth/confirm', { method: 'POST', headers: csrfHeaders() });
-  const data = await res.json();
-  if (data.success) {
-    showToast(data.message, 'success');
-    setTimeout(() => location.reload(), 2000);
-  } else {
-    showToast(data.message, 'danger');
-  }
-}
-
 async function triggerScrape() {
   const res = await fetch('/scrape', { method: 'POST', headers: csrfHeaders() });
   if (res.ok) {
@@ -707,7 +671,7 @@ async function triggerScrape() {
     setTimeout(() => location.reload(), 5000);
   } else {
     const data = await res.json();
-    showToast(data.detail || 'Scrape failed', 'danger');
+    showToast(data.detail || 'Sync failed', 'danger');
   }
 }
 
