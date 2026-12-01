@@ -78,6 +78,7 @@ from app.scraper import ensure_auth, open_login_browser, confirm_login, scrape_l
 from app.phone_lookup import lookup_phone_reputation, normalize_phone, to_json as phone_lookup_to_json
 from app import ads_api
 from app import lead_feedback
+from app import alerts
 from app.r2 import get_audio_bytes as r2_get_audio, upload_audio as r2_upload
 from app.tokens import verify_audio_token
 from app.transcriber import transcribe_audio
@@ -298,6 +299,13 @@ async def _scheduled_sync():
     await _scan_all_clients_task(eligible)
     # Spend any leftover daily IPQS quota rating historical caller numbers.
     await _drip_phone_lookups()
+    await alerts.note_auto_sync_finished()
+    await _run_alert_checks()
+
+
+async def _run_alert_checks() -> None:
+    """Every 30 min and after each auto-sync: email new / ongoing / resolved problems."""
+    await alerts.run_checks(SYNC_ENABLED, BASE_URL)
 
 
 @asynccontextmanager
@@ -325,6 +333,10 @@ async def lifespan(app: FastAPI):
     _scheduler.add_job(
         _process_webhook_retries, "interval", minutes=5,
         id="webhook_retries", misfire_grace_time=60,
+    )
+    _scheduler.add_job(
+        _run_alert_checks, "interval", minutes=30,
+        id="alert_checks", misfire_grace_time=600,
     )
     if SYNC_ENABLED:
         # Every 2 hours, 8am–8pm Eastern (8,10,12,14,16,18,20 = 7 runs/day).
@@ -941,7 +953,9 @@ async def _sync_via_ads_api(client: dict, max_leads: int = 50, days: int = 30) -
         recs = await ads_api.fetch_leads(cid, days=days)
     except Exception as e:
         logger.error(f"[{client['slug']}] Google Ads API lead read failed: {e}")
+        await alerts.note_sync_error(client, f"Google Ads API lead read failed: {e}")
         return
+    await alerts.clear_sync_error(client)
     logger.info(f"[{client['slug']}] Google Ads API: {len(recs)} lead(s) in the last {days} days.")
     for rec in recs[:max_leads]:
         try:
@@ -994,6 +1008,9 @@ async def _scrape_and_process_all(client: dict, max_leads: int = 50):
         return await _sync_via_ads_api(client, max_leads=max_leads)
     if not await ensure_auth():
         logger.info(f"[{client['slug']}] Skipped — no Google Ads match and the browser login has expired.")
+        await alerts.note_sync_error(client, "Not synced: the account isn't matched to Google Ads (link it under the "
+                                             "manager account or set its Ads customer id) and the Google browser login "
+                                             "for the inbox scraper has expired.")
         return
     client_id = client["id"]
     count_before = await get_leads_count(client_id)
@@ -1042,6 +1059,7 @@ async def _scrape_and_process_all(client: dict, max_leads: int = 50):
                                on_lead=_persist_and_process)
     except RuntimeError as e:
         logger.error(f"Scrape failed: {e}")
+        await alerts.note_sync_error(client, f"Inbox scrape failed: {e}")
         return
     except Exception as e:
         # A mid-scrape crash no longer loses work — leads were persisted as they came.
@@ -1050,6 +1068,7 @@ async def _scrape_and_process_all(client: dict, max_leads: int = 50):
     count_after = await get_leads_count(client_id)
     new_leads = max(0, count_after - count_before)
     logger.info(f"[{client['slug']}] Full scrape complete. {new_leads} new lead(s).")
+    await alerts.clear_sync_error(client)
     await _finish_sync(client, new_leads)
 
 
@@ -1486,7 +1505,27 @@ async def _team_page(request: Request, error: str | None = None, notice: str | N
         "notice": notice,
         "admin_recovery": ADMIN_RECOVERY,
         "google_login": _google_login_configured(),
+        "alerts_email_configured": alerts.email_configured(),
+        "alert_recipients": alerts.recipients(),
     }, status_code=status_code)
+
+
+@app.post("/admin/alerts/test")
+async def admin_alerts_test(request: Request, _csrf: None = Depends(_csrf_form)):
+    """Send a test alert email so the SMTP settings can be checked."""
+    if not _is_admin(request):
+        raise HTTPException(status_code=403)
+    who = (_current_admin(request) or {}).get("name") or "someone"
+    try:
+        await alerts.send_email("LSA Analyzer: test alert",
+                                f"This is a test alert sent by {who} from the Team page.\n\n"
+                                f"If you got this, alert emails work. Real alerts go to: "
+                                f"{', '.join(alerts.recipients())}.")
+    except Exception as e:
+        logger.warning(f"[alerts] test email failed: {e}")
+        return await _team_page(request, error=f"Test email failed: {e}", status_code=502)
+    await _log(request, "Sent test alert email", detail=", ".join(alerts.recipients()))
+    return await _team_page(request, notice=f"Test email sent to {', '.join(alerts.recipients())}.")
 
 
 @app.get("/admin/team", response_class=HTMLResponse)
@@ -1721,8 +1760,15 @@ async def agency_dashboard(request: Request):
     # alphabetical by default; the table is re-sortable client-side
     active.sort(key=lambda r: r["client"]["name"].lower())
 
+    try:
+        alert_problems = await alerts.collect_problems(SYNC_ENABLED)
+    except Exception as e:
+        logger.warning(f"[alerts] dashboard check failed: {e}")
+        alert_problems = []
     return templates.TemplateResponse(request, "agency_dashboard.html", {
         **ctx,
+        "alert_problems": alert_problems,
+        "alerts_email_configured": alerts.email_configured(),
         "active_rows": active,
         "inactive_rows": inactive,
         "totals": {

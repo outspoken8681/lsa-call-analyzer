@@ -742,3 +742,36 @@ async def list_activity(limit: int = 200) -> list[dict]:
                FROM activity_log a LEFT JOIN clients c ON c.id = a.client_id
                ORDER BY a.at DESC LIMIT $1""", limit)
         return [dict(r) for r in rows]
+
+
+# ── Alert inputs ──────────────────────────────────────────────────────────────
+
+async def get_unfinished_recent_leads(since_call_date: str) -> list[dict]:
+    """Leads from active, non-demo clients called on/after since_call_date
+    (Eastern 'YYYY-MM-DDTHH:MM:SS') whose analysis hasn't completed."""
+    async with _get_pool().acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT l.id, l.client_id, c.name AS client_name, l.lead_type, l.call_date,
+                      l.scraped_at, l.scrape_status, l.transcription_status, l.analysis_status,
+                      l.error_message
+               FROM leads l JOIN clients c ON c.id = l.client_id
+               WHERE COALESCE(c.is_demo, 0) = 0 AND COALESCE(c.is_active, 1) = 1
+                 AND l.call_date >= $1
+                 AND l.analysis_status IS DISTINCT FROM 'completed'
+               ORDER BY l.call_date DESC""",
+            since_call_date)
+        return [dict(r) for r in rows]
+
+
+async def get_client_lead_activity(since_call_date: str) -> list[dict]:
+    """Per active, non-demo client: leads since since_call_date and newest call_date."""
+    async with _get_pool().acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT c.id, c.name, c.last_synced_at, c.ads_customer_id, c.lead_list_url,
+                      COUNT(l.id) FILTER (WHERE l.call_date >= $1) AS leads_30d,
+                      MAX(l.call_date) AS newest_call
+               FROM clients c LEFT JOIN leads l ON l.client_id = c.id
+               WHERE COALESCE(c.is_demo, 0) = 0 AND COALESCE(c.is_active, 1) = 1
+               GROUP BY c.id ORDER BY c.name""",
+            since_call_date)
+        return [dict(r) for r in rows]

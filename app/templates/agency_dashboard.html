@@ -13,6 +13,18 @@
 
 {% block content %}
 {% include "_scan_all_progress.html" %}
+{% if alert_problems %}
+<div class="alert {{ 'alert-danger' if alert_problems | selectattr('severity', 'equalto', 'critical') | list else 'alert-warning' }} small mb-3">
+  <div class="fw-semibold mb-1"><i class="bi bi-exclamation-octagon me-1"></i>{{ alert_problems | length }} problem{{ 's' if alert_problems | length != 1 }} need{{ '' if alert_problems | length != 1 else 's' }} attention
+    {% if not alerts_email_configured %}<span class="fw-normal text-muted">· alert emails aren't set up (see Team page)</span>{% endif %}
+  </div>
+  <ul class="mb-0 ps-3">
+    {% for p in alert_problems %}
+    <li><strong>{{ p.title }}</strong>{% if p.detail %}<div class="text-muted" style="white-space:pre-line">{{ p.detail }}</div>{% endif %}</li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
 <div class="d-flex align-items-center justify-content-between mb-3">
   <div>
     <h4 class="mb-0 fw-semibold">Agency Dashboard</h4>

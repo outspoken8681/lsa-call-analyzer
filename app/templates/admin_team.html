@@ -83,6 +83,22 @@
   </div>
 
   <div class="col-lg-7">
+    <div class="card border-0 shadow-sm mb-4">
+      <div class="card-body">
+        <h6 class="fw-semibold mb-1"><i class="bi bi-bell me-1"></i>Alert emails</h6>
+        {% if alerts_email_configured %}
+        <p class="small text-muted mb-2">Problems are checked every 30 minutes and emailed to
+          <strong>{{ alert_recipients | join(', ') }}</strong>: once when they start, a daily reminder while they last, and once when they clear.</p>
+        <form method="post" action="/admin/alerts/test" class="m-0">
+          <input type="hidden" name="csrf_token">
+          <button type="submit" class="btn btn-sm btn-outline-primary"><i class="bi bi-send me-1"></i>Send a test email</button>
+        </form>
+        {% else %}
+        <p class="small text-muted mb-0">Not set up yet. Add <code>ALERT_EMAIL_TO</code>, <code>SMTP_HOST</code>, <code>SMTP_PORT</code>,
+          <code>SMTP_USER</code> and <code>SMTP_PASSWORD</code> on Railway. Until then, problems only show on the Agency dashboard.</p>
+        {% endif %}
+      </div>
+    </div>
     <div class="card border-0 shadow-sm">
       <div class="card-body">
         <h6 class="fw-semibold mb-3"><i class="bi bi-clock-history me-1"></i>Activity log <span class="text-muted fw-normal small">(latest 200)</span></h6>

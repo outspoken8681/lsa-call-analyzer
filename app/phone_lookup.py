@@ -36,6 +36,7 @@ _EXT_RE = re.compile(r'\bext\.?\s*\d+', re.I)
 # IPQS bills the attempt even when it refuses the lookup, so retrying through
 # an exhausted allowance actively drains the *next* one.
 _quota_blocked_until: float = 0.0
+_block_reason: str = ""        # IPQS's own message for the current back-off (for alerts)
 _BACKOFF_MONTHLY = 24 * 3600   # "insufficient credits" — allowance gone for the month
 _BACKOFF_DAILY = 6 * 3600      # daily cap / rate limit — try again later today
 
@@ -47,6 +48,11 @@ def enabled() -> bool:
 def blocked() -> bool:
     """True while we're backing off after a quota/credit refusal."""
     return time.time() < _quota_blocked_until
+
+
+def block_reason() -> str:
+    """IPQS's refusal message while backing off, else ''."""
+    return _block_reason if blocked() else ""
 
 
 def _is_exhaustion_message(msg: str) -> bool:
@@ -79,7 +85,7 @@ async def lookup_phone_reputation(raw_phone: str | None) -> Optional[dict]:
     None when disabled, unratable (no/invalid number), or when the number is a
     Google tracking number (extension present).
     """
-    global _quota_blocked_until
+    global _quota_blocked_until, _block_reason
     if not enabled():
         return None
     if time.time() < _quota_blocked_until:
@@ -106,6 +112,7 @@ async def lookup_phone_reputation(raw_phone: str | None) -> Optional[dict]:
             monthly = "insufficient credit" in msg.lower()
             pause = _BACKOFF_MONTHLY if monthly else _BACKOFF_DAILY
             _quota_blocked_until = time.time() + pause
+            _block_reason = msg
             logger.warning(f"[phone-lookup] IPQS refused ({msg!r}) — pausing lookups for {pause // 3600}h.")
         else:
             logger.warning(f"[phone-lookup] IPQS error: {msg}")
