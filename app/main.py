@@ -88,6 +88,7 @@ from app import ads_api
 from app import lead_feedback
 from app import alerts
 from app import retention
+from app import digest
 from app.r2 import delete_audio as r2_delete
 from app.r2 import get_audio_bytes as r2_get_audio, upload_audio as r2_upload
 from app.tokens import verify_audio_token
@@ -347,6 +348,10 @@ async def _scheduled_sync():
     await _run_alert_checks()
 
 
+async def _run_digests() -> None:
+    await digest.run(BASE_URL)
+
+
 async def _run_retention() -> None:
     result = await retention.run()
     try:
@@ -383,6 +388,11 @@ async def lifespan(app: FastAPI):
     _scheduler.add_job(
         _run_alert_checks, "interval", minutes=30,
         id="alert_checks", misfire_grace_time=600,
+    )
+    # Client email digests: daily ones every morning, weekly ones on Mondays.
+    _scheduler.add_job(
+        _run_digests, CronTrigger(hour=8, minute=0, timezone=_EASTERN),
+        id="digests", misfire_grace_time=3600,
     )
     # Retention (13 months) + deleting offboarded clients after 30 days.
     _scheduler.add_job(
@@ -1679,11 +1689,13 @@ async def admin_update_client(
     business_type: str = Form(""),
     google_account_id: str = Form(""),
     ads_customer_id: str = Form(""),
+    digest_frequency: str = Form("off"),
     _csrf: None = Depends(_csrf_form),
 ):
     if not _is_admin(request):
         return RedirectResponse("/admin/login", status_code=302)
     updates: dict = {
+        "digest_frequency":   digest_frequency if digest_frequency in digest.FREQUENCIES else "off",
         "name":               name,
         "slug":               slug.lower().strip(),
         "lead_list_url":      lead_list_url or None,
@@ -1730,7 +1742,7 @@ async def admin_add_portal_user(request: Request, client_id: int, name: str = Fo
                 f"Hi {name},\n\nTriple Take Marketing has given you access to {client['name']}'s lead reports: "
                 f"every call and message from Google Local Services Ads, with recordings, summaries and lead scores.\n\n"
                 f"To sign in, go to {url} and enter this email address ({email}). We'll email you a link "
-                f"that signs you in; there's no password to remember.\n\nTriple Take Marketing", alerts.client_sender())
+                f"that signs you in; there's no password to remember.\n\nTriple Take Marketing", alerts.client_sender(), alerts.client_reply_to())
         except Exception as e:
             logger.error(f"[portal] invite to {email} failed: {e}")
             raise HTTPException(status_code=409, detail=f"Added {email}, but the invite email failed: {e}")
@@ -1765,6 +1777,26 @@ async def admin_portal_user_signout(request: Request, user_id: int, _csrf: None 
     await _reload_portal_users()
     await _log(request, "Signed client portal user out everywhere", client_id=user["client_id"],
                detail=f"{user['name']} <{user['email']}>")
+    return RedirectResponse("/admin/clients", status_code=302)
+
+
+@app.post("/admin/clients/{client_id}/digest-preview")
+async def admin_digest_preview(request: Request, client_id: int, _csrf: None = Depends(_csrf_form)):
+    """Email this client's digest (the last 7 days) to the signed-in team member only."""
+    me = _current_admin(request)
+    if not me:
+        return RedirectResponse("/admin/login", status_code=302)
+    if not me.get("email"):
+        raise HTTPException(status_code=400, detail="Sign in with Google (not the shared password) to get a preview.")
+    client = await get_client(client_id)
+    if not client:
+        raise HTTPException(status_code=404)
+    try:
+        status = await digest.send_for_client(client, "weekly", BASE_URL or str(request.base_url).rstrip("/"),
+                                              _datetime.now(_timezone.utc), to=[me["email"]])
+    except Exception as e:
+        raise HTTPException(status_code=409, detail=f"Preview not sent: {e}")
+    await _log(request, "Sent digest preview to self", client_id=client_id, detail=status)
     return RedirectResponse("/admin/clients", status_code=302)
 
 
@@ -2525,7 +2557,7 @@ async def portal_send_link(request: Request, slug: str, email: str = Form(...), 
                 [user["email"]], f"Your sign-in link for {client['name']} lead reports",
                 f"Hi {user['name']},\n\nHere is your sign-in link for {client['name']}'s lead reports:\n\n{link}\n\n"
                 f"It works once and expires in {PORTAL_LINK_MINUTES} minutes. If you didn't ask for it, "
-                f"you can ignore this email.\n\nTriple Take Marketing", alerts.client_sender())
+                f"you can ignore this email.\n\nTriple Take Marketing", alerts.client_sender(), alerts.client_reply_to())
         except Exception as e:
             logger.error(f"[portal] sign-in email to {user['email']} failed: {e}")
     else:

@@ -131,6 +131,9 @@ ALTER TABLE leads ADD COLUMN IF NOT EXISTS scrubbed_at TIMESTAMPTZ;
 -- Offboarding: sync/portal off at offboarded_at; everything deleted after delete_after.
 ALTER TABLE clients ADD COLUMN IF NOT EXISTS offboarded_at TIMESTAMPTZ;
 ALTER TABLE clients ADD COLUMN IF NOT EXISTS delete_after TIMESTAMPTZ;
+-- Client email digest to the client's portal users: 'off' | 'daily' | 'weekly'.
+ALTER TABLE clients ADD COLUMN IF NOT EXISTS digest_frequency TEXT DEFAULT 'off';
+ALTER TABLE clients ADD COLUMN IF NOT EXISTS digest_last_sent TIMESTAMPTZ;
 ALTER TABLE leads ADD COLUMN IF NOT EXISTS google_feedback_submitted INTEGER;
 ALTER TABLE leads ADD COLUMN IF NOT EXISTS google_feedback_json TEXT;
 
@@ -949,3 +952,20 @@ async def delete_old_portal_login_links() -> int:
     async with _get_pool().acquire() as conn:
         res = await conn.execute("DELETE FROM portal_login_links WHERE expires_at < NOW() - INTERVAL '1 day'")
         return int(res.split()[-1])
+
+
+
+async def get_leads_between(client_id: int, start_utc: str, end_utc: str) -> list[dict]:
+    """Leads called in [start_utc, end_utc). call_date is stored as naive UTC ISO text."""
+    async with _get_pool().acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT id, lead_type, call_date, is_answered, charge_status, contact_name, caller_name,
+                      job_type, qualification_score, spam_score, analysis_json, analysis_status
+               FROM leads WHERE client_id = $1 AND call_date >= $2 AND call_date < $3
+               ORDER BY call_date""", client_id, start_utc, end_utc)
+        return [dict(r) for r in rows]
+
+
+async def mark_digest_sent(client_id: int) -> None:
+    async with _get_pool().acquire() as conn:
+        await conn.execute("UPDATE clients SET digest_last_sent = NOW() WHERE id = $1", client_id)

@@ -95,11 +95,17 @@ def client_sender() -> str:
     return _env("CLIENT_EMAIL_FROM") or _sender()
 
 
+def client_reply_to() -> str:
+    """Where clients' replies go: CLIENT_REPLY_TO, else the first alert recipient
+    (never the From address, which may be an internal inbox such as flo@)."""
+    return _env("CLIENT_REPLY_TO") or (recipients()[0] if recipients() else "")
+
+
 def _sender() -> str:
     return _env("ALERT_EMAIL_FROM") or _env("SMTP_USER")
 
 
-async def _send_postmark(subject: str, body: str, to: list[str], sender: str) -> None:
+async def _send_postmark(subject: str, body: str, to: list[str], sender: str, reply_to: str = "") -> None:
     async with httpx.AsyncClient(timeout=20) as http:
         r = await http.post("https://api.postmarkapp.com/email", headers={
             "Accept": "application/json", "Content-Type": "application/json",
@@ -107,6 +113,7 @@ async def _send_postmark(subject: str, body: str, to: list[str], sender: str) ->
         }, json={
             "From": sender, "To": ", ".join(to), "Subject": subject, "TextBody": body,
             "MessageStream": "outbound",
+            **({"ReplyTo": reply_to} if reply_to else {}),
             # So mail systems treat it as automatic mail (no auto-replies back).
             "Headers": [{"Name": "Auto-Submitted", "Value": "auto-generated"}],
         })
@@ -118,8 +125,10 @@ async def _send_postmark(subject: str, body: str, to: list[str], sender: str) ->
         raise RuntimeError(f"Postmark refused the email: {j.get('Message') or r.text[:200]} (HTTP {r.status_code})")
 
 
-def _send_sync(subject: str, body: str, to: list[str], sender: str) -> None:
+def _send_sync(subject: str, body: str, to: list[str], sender: str, reply_to: str = "") -> None:
     msg = EmailMessage()
+    if reply_to:
+        msg["Reply-To"] = reply_to
     msg["Subject"] = subject
     msg["From"] = sender
     msg["To"] = ", ".join(to)
@@ -144,7 +153,8 @@ async def send_email(subject: str, body: str) -> None:
     await send_email_to(recipients(), subject, body, _sender())
 
 
-async def send_email_to(to: list[str], subject: str, body: str, sender: str | None = None) -> None:
+async def send_email_to(to: list[str], subject: str, body: str, sender: str | None = None,
+                        reply_to: str = "") -> None:
     """Send one email to the given addresses. Raises on failure."""
     if not sending_configured():
         raise RuntimeError("Email isn't configured (POSTMARK_SERVER_TOKEN or SMTP_*).")
@@ -152,9 +162,9 @@ async def send_email_to(to: list[str], subject: str, body: str, sender: str | No
         raise RuntimeError("No recipients.")
     sender = sender or _sender()
     if _postmark_token():
-        await _send_postmark(subject, body, to, sender)
+        await _send_postmark(subject, body, to, sender, reply_to)
     else:
-        await asyncio.to_thread(_send_sync, subject, body, to, sender)
+        await asyncio.to_thread(_send_sync, subject, body, to, sender, reply_to)
 
 
 # ── Sync bookkeeping (called from the sync code) ──────────────────────────────
