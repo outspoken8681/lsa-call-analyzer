@@ -67,3 +67,48 @@ async def get_audio_bytes(key: str) -> Optional[bytes]:
     except Exception as e:
         logger.error(f"R2 fetch failed for {key}: {e}")
         return None
+
+
+async def delete_audio(key: str) -> bool:
+    """Delete one recording from R2. True if deleted (or already gone)."""
+    if not _enabled() or not key:
+        return False
+    try:
+        c = _client()
+        await asyncio.to_thread(c.delete_object, Bucket=R2_BUCKET, Key=key)
+        logger.info(f"R2 delete OK: {key}")
+        return True
+    except Exception as e:
+        logger.error(f"R2 delete failed for {key}: {e}")
+        return False
+
+
+async def delete_prefix(prefix: str) -> int:
+    """Delete every object under prefix (e.g. a client's 'slug/'). Returns the count deleted."""
+    if not _enabled() or not prefix or not prefix.endswith("/"):
+        return 0   # never delete a whole bucket by passing an empty/odd prefix
+
+    def _run() -> int:
+        c = _client()
+        deleted = 0
+        token = None
+        while True:
+            kw = {"Bucket": R2_BUCKET, "Prefix": prefix}
+            if token:
+                kw["ContinuationToken"] = token
+            page = c.list_objects_v2(**kw)
+            keys = [{"Key": o["Key"]} for o in page.get("Contents", [])]
+            for i in range(0, len(keys), 1000):
+                c.delete_objects(Bucket=R2_BUCKET, Delete={"Objects": keys[i:i + 1000], "Quiet": True})
+                deleted += len(keys[i:i + 1000])
+            if not page.get("IsTruncated"):
+                return deleted
+            token = page.get("NextContinuationToken")
+
+    try:
+        n = await asyncio.to_thread(_run)
+        logger.info(f"R2 deleted {n} object(s) under {prefix}")
+        return n
+    except Exception as e:
+        logger.error(f"R2 delete under {prefix} failed: {e}")
+        return 0

@@ -112,12 +112,32 @@
                 {% endif %}
               </button>
             </form>
-            <form method="post" action="/admin/clients/{{ client.id }}/delete" onsubmit="return confirm('Delete {{ client.name }}? This will delete all their leads.')">
+            {% if not client.offboarded_at %}
+            <form method="post" action="/admin/clients/{{ client.id }}/offboard"
+                  onsubmit="return confirm('Offboard {{ client.name }}?\n\nSync stops and their portal closes now. All their leads, recordings, notes and metrics are permanently deleted in 30 days; you can cancel until then.')">
               <input type="hidden" name="csrf_token">
-              <button type="submit" class="btn btn-sm btn-outline-danger"><i class="bi bi-trash"></i></button>
+              <button type="submit" class="btn btn-sm btn-outline-danger" title="Offboard client"><i class="bi bi-box-arrow-right me-1"></i>Offboard</button>
             </form>
+            {% endif %}
           </div>
         </div>
+        {% if client.offboarded_at %}
+        <div class="alert alert-warning small py-2 d-flex flex-wrap align-items-center gap-2">
+          <i class="bi bi-hourglass-split"></i>
+          <span class="me-auto"><strong>Offboarding:</strong> sync off and portal closed since {{ client.offboarded_at.strftime('%b %-d') }}.
+            All data is permanently deleted on <strong>{{ client.delete_after.strftime('%b %-d, %Y') }}</strong>.
+            Also unlink the account from the Google Ads manager account.</span>
+          <form method="post" action="/admin/clients/{{ client.id }}/cancel-offboard" class="m-0">
+            <input type="hidden" name="csrf_token">
+            <button type="submit" class="btn btn-sm btn-outline-secondary">Cancel offboarding</button>
+          </form>
+          <form method="post" action="/admin/clients/{{ client.id }}/delete" class="m-0"
+                onsubmit="return confirm('Permanently delete ALL of {{ client.name }}\'s data now?\n\nLeads, recordings, transcripts, notes and metrics are deleted and cannot be recovered.')">
+            <input type="hidden" name="csrf_token">
+            <button type="submit" class="btn btn-sm btn-danger">Delete now</button>
+          </form>
+        </div>
+        {% endif %}
 
         <form method="post" action="/admin/clients/{{ client.id }}/update">
           <input type="hidden" name="csrf_token">

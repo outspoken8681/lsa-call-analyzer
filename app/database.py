@@ -126,6 +126,11 @@ ALTER TABLE clients ADD COLUMN IF NOT EXISTS ads_customer_id TEXT;
 -- lead_feedback_submitted flag (set by a rating sent from here OR made in the
 -- Google Ads Leads page); google_feedback_json records what this app sent:
 -- {answer, reason, comment, sent_at, credit_decision}.
+-- Retention (13 months): personal data removed, stats kept. See app/retention.py.
+ALTER TABLE leads ADD COLUMN IF NOT EXISTS scrubbed_at TIMESTAMPTZ;
+-- Offboarding: sync/portal off at offboarded_at; everything deleted after delete_after.
+ALTER TABLE clients ADD COLUMN IF NOT EXISTS offboarded_at TIMESTAMPTZ;
+ALTER TABLE clients ADD COLUMN IF NOT EXISTS delete_after TIMESTAMPTZ;
 ALTER TABLE leads ADD COLUMN IF NOT EXISTS google_feedback_submitted INTEGER;
 ALTER TABLE leads ADD COLUMN IF NOT EXISTS google_feedback_json TEXT;
 
@@ -216,9 +221,10 @@ async def get_client(client_id: int) -> Optional[dict]:
 
 
 async def get_client_by_slug(slug: str) -> Optional[dict]:
+    """Client portal lookup. Offboarded clients are hidden, which closes their portal."""
     async with _get_pool().acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT * FROM clients WHERE slug = $1", slug
+            "SELECT * FROM clients WHERE slug = $1 AND offboarded_at IS NULL", slug
         )
         return dict(row) if row else None
 
@@ -774,4 +780,66 @@ async def get_client_lead_activity(since_call_date: str) -> list[dict]:
                WHERE COALESCE(c.is_demo, 0) = 0 AND COALESCE(c.is_active, 1) = 1
                GROUP BY c.id ORDER BY c.name""",
             since_call_date)
+        return [dict(r) for r in rows]
+
+
+
+# ── Retention + offboarding ───────────────────────────────────────────────────
+
+# Columns cleared when a lead passes the retention period. Kept: id, dates,
+# lead type, job type, duration, charge status, answered, lead/spam scores,
+# statuses and the "rated in Google" flag, so charts and totals still work.
+SCRUB_COLUMNS = (
+    "caller_name", "caller_phone", "contact_name", "location", "lead_url",
+    "audio_url", "audio_path", "transcript", "call_summary", "qualification_reason",
+    "analysis_json", "error_message", "phone_lookup_json", "spam_reasons", "spam_signals",
+    "google_feedback_json",
+)
+
+
+async def get_leads_due_for_scrub(before_call_date: str, limit: int = 500) -> list[dict]:
+    """Leads called before before_call_date (Eastern ISO) not yet scrubbed, non-demo clients."""
+    async with _get_pool().acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT l.id, l.client_id, l.audio_url, l.audio_path
+               FROM leads l JOIN clients c ON c.id = l.client_id
+               WHERE COALESCE(c.is_demo, 0) = 0 AND l.scrubbed_at IS NULL
+                 AND l.call_date IS NOT NULL AND l.call_date < $1
+               ORDER BY l.call_date LIMIT $2""",
+            before_call_date, limit)
+        return [dict(r) for r in rows]
+
+
+async def scrub_lead(client_id: int, lead_id: str) -> None:
+    sets = ", ".join(f"{c} = NULL" for c in SCRUB_COLUMNS)
+    async with _get_pool().acquire() as conn:
+        await conn.execute(
+            f"UPDATE leads SET {sets}, scrubbed_at = NOW() WHERE client_id = $1 AND id = $2",
+            client_id, lead_id)
+
+
+async def get_client_audio(client_id: int) -> list[dict]:
+    async with _get_pool().acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT audio_url, audio_path FROM leads WHERE client_id = $1 "
+            "AND (audio_url IS NOT NULL OR audio_path IS NOT NULL)", client_id)
+        return [dict(r) for r in rows]
+
+
+async def set_client_offboarding(client_id: int, delete_after) -> None:
+    """Start (delete_after = a datetime) or cancel (None) a client's offboarding."""
+    async with _get_pool().acquire() as conn:
+        if delete_after is None:
+            await conn.execute(
+                "UPDATE clients SET offboarded_at = NULL, delete_after = NULL WHERE id = $1", client_id)
+        else:
+            await conn.execute(
+                "UPDATE clients SET offboarded_at = NOW(), delete_after = $2, is_active = 0 WHERE id = $1",
+                client_id, delete_after)
+
+
+async def get_clients_due_for_deletion() -> list[dict]:
+    async with _get_pool().acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT * FROM clients WHERE delete_after IS NOT NULL AND delete_after <= NOW()")
         return [dict(r) for r in rows]

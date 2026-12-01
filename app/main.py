@@ -64,6 +64,7 @@ from app.database import (
     update_webhook_delivery,
     upsert_daily_metric,
     upsert_lead,
+    set_client_offboarding,
     list_admin_users,
     get_admin_user,
     get_admin_user_by_email,
@@ -79,6 +80,8 @@ from app.phone_lookup import lookup_phone_reputation, normalize_phone, to_json a
 from app import ads_api
 from app import lead_feedback
 from app import alerts
+from app import retention
+from app.r2 import delete_audio as r2_delete
 from app.r2 import get_audio_bytes as r2_get_audio, upload_audio as r2_upload
 from app.tokens import verify_audio_token
 from app.transcriber import transcribe_audio
@@ -303,6 +306,19 @@ async def _scheduled_sync():
     await _run_alert_checks()
 
 
+async def _run_retention() -> None:
+    result = await retention.run()
+    for name in result["deleted_clients"]:
+        try:
+            if alerts.email_configured():
+                await alerts.send_email(f"LSA Analyzer: {name}'s data was deleted",
+                                        f"{name} was offboarded 30+ days ago. Its leads, recordings, notes and "
+                                        f"metrics have now been permanently deleted.\n\nIf you haven't already, "
+                                        f"unlink its account from the Google Ads manager account.")
+        except Exception as e:
+            logger.warning(f"[retention] deletion email failed: {e}")
+
+
 async def _run_alert_checks() -> None:
     """Every 30 min and after each auto-sync: email new / ongoing / resolved problems."""
     await alerts.run_checks(SYNC_ENABLED, BASE_URL)
@@ -337,6 +353,11 @@ async def lifespan(app: FastAPI):
     _scheduler.add_job(
         _run_alert_checks, "interval", minutes=30,
         id="alert_checks", misfire_grace_time=600,
+    )
+    # Retention (13 months) + deleting offboarded clients after 30 days.
+    _scheduler.add_job(
+        _run_retention, CronTrigger(hour=3, minute=0, timezone=_EASTERN),
+        id="retention", misfire_grace_time=3600,
     )
     if SYNC_ENABLED:
         # Every 2 hours, 8am–8pm Eastern (8,10,12,14,16,18,20 = 7 runs/day).
@@ -850,7 +871,7 @@ def _uses_ads_api(client: dict) -> bool:
 
 
 def _can_sync(client: dict, browser_auth: bool) -> bool:
-    if client.get("is_demo") or not client.get("is_active", 1):
+    if client.get("is_demo") or not client.get("is_active", 1) or client.get("offboarded_at"):
         return False
     if _uses_ads_api(client):
         return ads_api.enabled()
@@ -1682,13 +1703,50 @@ async def admin_update_client(
     return RedirectResponse("/admin/clients", status_code=302)
 
 
-@app.post("/admin/clients/{client_id}/delete")
-async def admin_delete_client(request: Request, client_id: int, _csrf: None = Depends(_csrf_form)):
+@app.post("/admin/clients/{client_id}/offboard")
+async def admin_offboard_client(request: Request, client_id: int, _csrf: None = Depends(_csrf_form)):
+    """Stop syncing, close the portal, and schedule deletion of all the client's data in 30 days."""
     if not _is_admin(request):
         return RedirectResponse("/admin/login", status_code=302)
-    gone = await get_client(client_id)
-    await delete_client(client_id)
-    await _log(request, "Deleted client", detail=(gone or {}).get("name") or str(client_id))
+    client = await get_client(client_id)
+    if not client:
+        raise HTTPException(status_code=404)
+    deadline = retention.offboard_deadline()
+    await set_client_offboarding(client_id, deadline)
+    await _log(request, "Offboarded client", client_id=client_id,
+               detail=f"{client['name']}: portal closed, sync off; all data deleted on {deadline.astimezone(_EASTERN):%b %-d, %Y}")
+    return RedirectResponse("/admin/clients", status_code=302)
+
+
+@app.post("/admin/clients/{client_id}/cancel-offboard")
+async def admin_cancel_offboard(request: Request, client_id: int, _csrf: None = Depends(_csrf_form)):
+    if not _is_admin(request):
+        return RedirectResponse("/admin/login", status_code=302)
+    client = await get_client(client_id)
+    if not client:
+        raise HTTPException(status_code=404)
+    await set_client_offboarding(client_id, None)
+    await _log(request, "Cancelled client offboarding", client_id=client_id,
+               detail=f"{client['name']}: kept. Still paused; reactivate it on the Agency dashboard to sync again.")
+    return RedirectResponse("/admin/clients", status_code=302)
+
+
+@app.post("/admin/clients/{client_id}/delete")
+async def admin_delete_client(request: Request, client_id: int, _csrf: None = Depends(_csrf_form)):
+    """Delete an offboarded client's data now instead of waiting out the 30 days."""
+    if not _is_admin(request):
+        return RedirectResponse("/admin/login", status_code=302)
+    client = await get_client(client_id)
+    if not client:
+        raise HTTPException(status_code=404)
+    if not client.get("offboarded_at"):
+        raise HTTPException(status_code=409, detail="Offboard the client first; deletion only applies to offboarded clients.")
+    await set_client_offboarding(client_id, _datetime.now(_timezone.utc))
+    await _log(request, "Deleted offboarded client now (skipped the 30-day wait)", client_id=client_id, detail=client["name"])
+    deleted = await retention.delete_offboarded_clients()
+    if client["name"] not in deleted:
+        raise HTTPException(status_code=409, detail="Some recordings couldn't be deleted from storage; "
+                                                    "the nightly cleanup will retry.")
     return RedirectResponse("/admin/clients", status_code=302)
 
 
@@ -2344,6 +2402,8 @@ async def remove_lead(request: Request, lead_id: str, _csrf: None = Depends(_csr
     lead = await get_lead(client["id"], lead_id)
     if not lead:
         raise HTTPException(status_code=404, detail="Lead not found")
+    if lead.get("audio_url") and not await r2_delete(lead["audio_url"]):
+        raise HTTPException(status_code=409, detail="Couldn't delete the recording from storage; lead kept. Try again.")
     if lead.get("audio_path"):
         Path(lead["audio_path"]).unlink(missing_ok=True)
     await delete_lead(client["id"], lead_id)
