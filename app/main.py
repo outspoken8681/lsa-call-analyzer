@@ -1,3 +1,5 @@
+import base64
+import httpx
 import json
 import logging
 import os
@@ -9,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 _EASTERN = ZoneInfo("America/New_York")
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import bcrypt
 from dotenv import load_dotenv
@@ -62,6 +64,14 @@ from app.database import (
     update_webhook_delivery,
     upsert_daily_metric,
     upsert_lead,
+    list_admin_users,
+    get_admin_user,
+    get_admin_user_by_email,
+    create_admin_user,
+    update_admin_user,
+    touch_admin_login,
+    log_activity,
+    list_activity,
 )
 from app.webhook import deliver as webhook_deliver
 from app.scraper import ensure_auth, open_login_browser, confirm_login, scrape_lead_audio, scrape_all_leads, run_diagnostics, get_lead_list, scrape_impressions_for_date, scrape_account_summary, AUTH_STATE_PATH
@@ -191,9 +201,74 @@ def _get_admin_client_id(request: Request) -> int | None:
         return None
 
 
+# ── Admin identity ────────────────────────────────────────────────────────────
+# Each person signs in with "Sign in with Google"; only emails on the Team list
+# (admin_users table) get in. The shared ADMIN_PASSWORD only works while nobody
+# is on the Team list or Google sign-in isn't configured yet (first-time setup),
+# or when ADMIN_RECOVERY=true is set to get back in after a lockout.
+# The session cookie carries "u:<user id>:<session_version>"; bumping the
+# version (deactivate, "sign out everywhere") signs that person out everywhere.
+GOOGLE_LOGIN_CLIENT_ID = os.getenv("GOOGLE_LOGIN_CLIENT_ID", "").strip()
+GOOGLE_LOGIN_CLIENT_SECRET = os.getenv("GOOGLE_LOGIN_CLIENT_SECRET", "").strip()
+# Active users are cached in memory (single process) so _is_admin stays sync.
+ADMIN_RECOVERY = os.getenv("ADMIN_RECOVERY", "").lower() == "true"
+_SHARED_SESSION = "shared"
+_admin_users: dict[int, dict] = {}       # id -> {id, name, email, session_version}
+_admin_users_loaded = False
+# Secure cookies in production (Railway serves HTTPS); plain HTTP locally.
+_COOKIE_SECURE = bool(os.getenv("RAILWAY_ENVIRONMENT"))
+
+
+async def _reload_admin_users() -> None:
+    global _admin_users_loaded
+    users = await list_admin_users()
+    _admin_users.clear()
+    for u in users:
+        if u["is_active"]:
+            _admin_users[u["id"]] = {k: u[k] for k in ("id", "name", "email", "session_version")}
+    _admin_users_loaded = True
+
+
+def _google_login_configured() -> bool:
+    return bool(GOOGLE_LOGIN_CLIENT_ID and GOOGLE_LOGIN_CLIENT_SECRET)
+
+
+def _shared_login_allowed() -> bool:
+    # Never lock everyone out: the shared password keeps working until there is
+    # both someone on the Team list and a working Google sign-in.
+    return ADMIN_RECOVERY or not _google_login_configured() or (_admin_users_loaded and not _admin_users)
+
+
+def _current_admin(request: Request) -> dict | None:
+    """The signed-in person ({id, name, email}), or None if not signed in."""
+    val = _unsign(request.cookies.get("admin_session"))
+    if not val:
+        return None
+    if val == _SHARED_SESSION:
+        return {"id": None, "name": "Shared admin login", "email": None} if _shared_login_allowed() else None
+    try:
+        _, uid, ver = val.split(":")
+        user = _admin_users.get(int(uid))
+    except (ValueError, TypeError):
+        return None
+    if not user or user["session_version"] != int(ver):
+        return None
+    return {k: user[k] for k in ("id", "name", "email")}
+
+
 def _is_admin(request: Request) -> bool:
-    token = request.cookies.get("admin_session")
-    return bool(_unsign(token))
+    return _current_admin(request) is not None
+
+
+async def _log(request: Request, action: str, client_id: int | None = None,
+               lead_id: str | None = None, detail: str | None = None, who: dict | None = None) -> None:
+    """Record an admin action. Never raises: logging must not break the action.
+    Pass `who` when the action itself changes the person's session (team changes)."""
+    try:
+        who = who or _current_admin(request) or {}
+        await log_activity(who.get("id"), who.get("name"), action, client_id, lead_id, detail)
+    except Exception as e:
+        logger.warning(f"[activity] could not record {action}: {e}")
 
 
 def _portal_slug(request: Request) -> str | None:
@@ -228,6 +303,7 @@ async def _scheduled_sync():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    await _reload_admin_users()
 
     # Restore Google auth state. Railway's disk is ephemeral, so the durable copy
     # lives in the DB (uploaded via the local push_google_auth script). Prefer that;
@@ -328,6 +404,16 @@ def _fmt_call_date(date_str: str | None) -> str:
 templates.env.filters["fmt_call_date"] = _fmt_call_date
 
 
+def _fmt_activity_time(dt) -> str:
+    """Activity-log timestamps (timestamptz) shown in Eastern, e.g. 'Dec 1, 3:20 PM'."""
+    if not dt:
+        return ""
+    return dt.astimezone(_EASTERN).strftime("%b %-d, %-I:%M %p")
+
+
+templates.env.filters["fmt_activity_time"] = _fmt_activity_time
+
+
 def _google_account_id(lead_list_url: str | None) -> str | None:
     """Extract the Google customer ID (cid) from a client's lead list URL."""
     if not lead_list_url:
@@ -349,6 +435,7 @@ async def _admin_context(request: Request) -> dict:
     if not client_id and clients:
         client_id = clients[0]["id"]
     current_client = next((c for c in clients if c["id"] == client_id), None)
+    current_admin = _current_admin(request)
     base = BASE_URL or str(request.base_url).rstrip("/")
     return {
         "all_clients": clients,
@@ -356,6 +443,9 @@ async def _admin_context(request: Request) -> dict:
         "portal_mode": False,
         "base_url": base,
         "sync_enabled": SYNC_ENABLED,
+        "current_admin": current_admin,
+        # Signed in with the shared password: nudge toward personal logins.
+        "shared_admin_session": bool(current_admin) and current_admin.get("id") is None,
     }
 
 
@@ -1233,31 +1323,146 @@ async def _process_webhook_retries() -> None:
 
 
 # ── Admin auth routes ─────────────────────────────────────────────────────────
+# "Sign in with Google" (OpenID Connect, authorization-code flow). Google proves
+# who the person is; the Team list (admin_users) decides whether they get in.
+
+_GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+_GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+_GOOGLE_ISSUERS = ("accounts.google.com", "https://accounts.google.com")
+_OAUTH_STATE_COOKIE = "g_oauth"
+
+
+def _google_redirect_uri(request: Request) -> str:
+    base = BASE_URL or str(request.base_url).rstrip("/")
+    return f"{base}/admin/auth/google/callback"
+
+
+def _login_page(request: Request, error: str | None = None, status_code: int = 200):
+    return templates.TemplateResponse(request, "admin_login.html", {
+        "error": error,
+        "shared_login": _shared_login_allowed(),
+        "google_login": _google_login_configured(),
+    }, status_code=status_code)
+
 
 @app.get("/admin/login", response_class=HTMLResponse)
 async def admin_login_page(request: Request):
     if _is_admin(request):
         return RedirectResponse("/", status_code=302)
-    return templates.TemplateResponse(request, "admin_login.html", {})
+    return _login_page(request)
+
+
+def _set_admin_cookie(response, value: str) -> None:
+    response.set_cookie("admin_session", _sign(value), httponly=True, samesite="lax",
+                        secure=_COOKIE_SECURE, max_age=86400 * 30)
+
+
+@app.get("/admin/auth/google")
+async def admin_google_start(request: Request):
+    if not _google_login_configured():
+        return _login_page(request, "Google sign-in isn't set up yet (GOOGLE_LOGIN_CLIENT_ID / "
+                                    "GOOGLE_LOGIN_CLIENT_SECRET).", status_code=503)
+    state, nonce = _secrets.token_urlsafe(24), _secrets.token_urlsafe(24)
+    params = {
+        "client_id": GOOGLE_LOGIN_CLIENT_ID,
+        "redirect_uri": _google_redirect_uri(request),
+        "response_type": "code",
+        "scope": "openid email profile",
+        "state": state,
+        "nonce": nonce,
+        "prompt": "select_account",
+    }
+    response = RedirectResponse(f"{_GOOGLE_AUTH_URL}?{urlencode(params)}", status_code=302)
+    # Lax (not Strict) so the cookie comes back on Google's top-level redirect.
+    response.set_cookie(_OAUTH_STATE_COOKIE, _sign(f"{state}:{nonce}"), httponly=True,
+                        samesite="lax", secure=_COOKIE_SECURE, max_age=600)
+    return response
+
+
+def _decode_id_token_claims(id_token: str) -> dict:
+    """
+    Claims of an ID token received directly from Google's token endpoint over TLS.
+    Per OpenID Connect Core 3.1.3.7 the TLS exchange authenticates the issuer, so
+    the signature need not be re-verified here; iss/aud/exp/nonce are checked by
+    the caller.
+    """
+    payload = id_token.split(".")[1]
+    payload += "=" * (-len(payload) % 4)
+    return json.loads(base64.urlsafe_b64decode(payload))
+
+
+@app.get("/admin/auth/google/callback")
+async def admin_google_callback(request: Request, code: str = "", state: str = "", error: str = ""):
+    key = f"admin:{_client_ip(request)}"
+    locked = _login_lockout_remaining(key)
+    if locked:
+        return _login_page(request, f"Too many attempts. Try again in {locked // 60 + 1} minute(s).", 429)
+    if error:
+        return _login_page(request, "Google sign-in was cancelled.", 401)
+    saved = _unsign(request.cookies.get(_OAUTH_STATE_COOKIE), max_age=600) or ""
+    saved_state, _, saved_nonce = saved.partition(":")
+    if not code or not saved_state or not _hmac.compare_digest(saved_state, state):
+        return _login_page(request, "That sign-in link expired. Please try again.", 400)
+    try:
+        async with httpx.AsyncClient(timeout=20) as http:
+            r = await http.post(_GOOGLE_TOKEN_URL, data={
+                "code": code,
+                "client_id": GOOGLE_LOGIN_CLIENT_ID,
+                "client_secret": GOOGLE_LOGIN_CLIENT_SECRET,
+                "redirect_uri": _google_redirect_uri(request),
+                "grant_type": "authorization_code",
+            })
+        if r.status_code != 200:
+            raise ValueError(f"token exchange HTTP {r.status_code}: {r.text[:200]}")
+        claims = _decode_id_token_claims(r.json()["id_token"])
+    except Exception as e:
+        logger.warning(f"[login] Google sign-in failed: {e}")
+        return _login_page(request, "Google sign-in didn't complete. Please try again.", 502)
+
+    email = (claims.get("email") or "").lower()
+    valid = (claims.get("iss") in _GOOGLE_ISSUERS
+             and claims.get("aud") == GOOGLE_LOGIN_CLIENT_ID
+             and int(claims.get("exp") or 0) > _time.time()
+             and saved_nonce and _hmac.compare_digest(str(claims.get("nonce") or ""), saved_nonce)
+             and claims.get("email_verified") is True
+             and email)
+    if not valid:
+        logger.warning(f"[login] Rejected Google ID token for {email or 'unknown'}: failed checks.")
+        _record_login_failure(key)
+        return _login_page(request, "Google sign-in couldn't be verified. Please try again.", 401)
+
+    user = await get_admin_user_by_email(email)
+    if not user or not user["is_active"]:
+        _record_login_failure(key)
+        logger.info(f"[login] Google account {email} is not on the active Team list.")
+        return _login_page(request, f"{email} isn't on the Team list. Ask someone with access to add you.", 403)
+    _clear_login_failures(key)
+    await touch_admin_login(user["id"])
+    await _reload_admin_users()
+    response = RedirectResponse("/", status_code=302)
+    _set_admin_cookie(response, f"u:{user['id']}:{user['session_version']}")
+    response.delete_cookie(_OAUTH_STATE_COOKIE)
+    await log_activity(user["id"], user["name"], "Signed in with Google")
+    return response
 
 
 @app.post("/admin/login")
 async def admin_login(request: Request, password: str = Form(...), _csrf: None = Depends(_csrf_form)):
+    """Shared-password sign-in: first-time setup and recovery only."""
     key = f"admin:{_client_ip(request)}"
     locked = _login_lockout_remaining(key)
     if locked:
-        return templates.TemplateResponse(
-            request, "admin_login.html",
-            {"error": f"Too many attempts. Try again in {locked // 60 + 1} minute(s)."},
-            status_code=429,
-        )
+        return _login_page(request, f"Too many attempts. Try again in {locked // 60 + 1} minute(s).", 429)
+    if not _shared_login_allowed():
+        return _login_page(request, "Use Sign in with Google.", 403)
     if ADMIN_PASSWORD and bcrypt.checkpw(password.encode(), _admin_hash):
         _clear_login_failures(key)
-        response = RedirectResponse("/", status_code=302)
-        response.set_cookie("admin_session", _sign("1"), httponly=True, samesite="lax", max_age=86400 * 30)
+        response = RedirectResponse("/admin/team" if not _admin_users else "/", status_code=302)
+        _set_admin_cookie(response, _SHARED_SESSION)
+        await log_activity(None, "Shared admin login", "Signed in with the shared password")
         return response
     _record_login_failure(key)
-    return templates.TemplateResponse(request, "admin_login.html", {"error": "Incorrect password"}, status_code=401)
+    return _login_page(request, "Incorrect password", 401)
 
 
 @app.post("/admin/logout")
@@ -1266,6 +1471,94 @@ async def admin_logout(_csrf: None = Depends(_csrf_form)):
     response.delete_cookie("admin_session")
     response.delete_cookie("admin_client_id")
     return response
+
+
+# ── Admin: team + activity log ────────────────────────────────────────────────
+
+async def _team_page(request: Request, error: str | None = None, notice: str | None = None,
+                     status_code: int = 200):
+    ctx = await _admin_context(request)
+    return templates.TemplateResponse(request, "admin_team.html", {
+        **ctx,
+        "users": await list_admin_users(),
+        "activity": await list_activity(200),
+        "error": error,
+        "notice": notice,
+        "admin_recovery": ADMIN_RECOVERY,
+        "google_login": _google_login_configured(),
+    }, status_code=status_code)
+
+
+@app.get("/admin/team", response_class=HTMLResponse)
+async def admin_team(request: Request):
+    if not _is_admin(request):
+        return RedirectResponse("/admin/login", status_code=302)
+    return await _team_page(request)
+
+
+@app.post("/admin/team")
+async def admin_team_add(request: Request, email: str = Form(...), name: str = Form(...),
+                         _csrf: None = Depends(_csrf_form)):
+    me = _current_admin(request)
+    if not me:
+        raise HTTPException(status_code=403)
+    email, name = email.strip().lower(), name.strip()
+    if not email or "@" not in email or not name:
+        return await _team_page(request, error="Enter a name and a valid email.", status_code=400)
+    if await get_admin_user_by_email(email):
+        return await _team_page(request, error=f"{email} is already on the team.", status_code=400)
+    await create_admin_user(email, name)
+    await _reload_admin_users()
+    await _log(request, "Added team member", detail=f"{name} <{email}>", who=me)
+    notice = f"{name} can now sign in with the Google account {email}."
+    if me.get("id") is None and not _shared_login_allowed():
+        notice += " The shared admin password no longer signs in: sign out, then use Sign in with Google."
+    return await _team_page(request, notice=notice)
+
+
+async def _guard_last_member(request: Request, me: dict, user_id: int):
+    if me.get("id") == user_id:
+        return await _team_page(request, error="You can't remove your own access.", status_code=400)
+    if len(_admin_users) <= 1 and user_id in _admin_users:
+        return await _team_page(request, error="Keep at least one active team member.", status_code=400)
+    return None
+
+
+@app.post("/admin/team/{user_id}/active")
+async def admin_team_set_active(request: Request, user_id: int, active: int = Form(...),
+                                _csrf: None = Depends(_csrf_form)):
+    me = _current_admin(request)
+    if not me:
+        raise HTTPException(status_code=403)
+    user = await get_admin_user(user_id)
+    if not user:
+        raise HTTPException(status_code=404)
+    if not active and (blocked := await _guard_last_member(request, me, user_id)):
+        return blocked
+    await update_admin_user(user_id, {"is_active": 1 if active else 0, "bump_session": True})
+    await _reload_admin_users()
+    await _log(request, "Reactivated team member" if active else "Deactivated team member",
+               detail=f"{user['name']} <{user['email']}>", who=me)
+    return await _team_page(request, notice=f"{user['name']} {'reactivated' if active else 'deactivated and signed out'}.")
+
+
+@app.post("/admin/team/{user_id}/signout")
+async def admin_team_sign_out(request: Request, user_id: int, _csrf: None = Depends(_csrf_form)):
+    """Sign someone out on every device (e.g. a lost laptop) without removing access."""
+    me = _current_admin(request)
+    if not me:
+        raise HTTPException(status_code=403)
+    user = await get_admin_user(user_id)
+    if not user:
+        raise HTTPException(status_code=404)
+    await update_admin_user(user_id, {"bump_session": True})
+    await _reload_admin_users()
+    await _log(request, "Signed team member out everywhere", detail=f"{user['name']} <{user['email']}>", who=me)
+    if me.get("id") == user_id:
+        response = RedirectResponse("/admin/login", status_code=302)
+        response.delete_cookie("admin_session")
+        return response
+    return await _team_page(request, notice=f"{user['name']} was signed out on every device.")
 
 
 # ── Admin: client management ──────────────────────────────────────────────────
@@ -1292,11 +1585,12 @@ async def admin_create_client(
 ):
     if not _is_admin(request):
         return RedirectResponse("/admin/login", status_code=302)
+    portal_password = portal_password.strip()
+    if portal_password and len(portal_password) < 10:
+        raise HTTPException(status_code=400, detail="Portal passwords need at least 10 characters.")
     pw_hash = bcrypt.hashpw(portal_password.encode(), bcrypt.gensalt()).decode() if portal_password else None
     client = await create_client(name, slug.lower().strip(), lead_list_url or None, pw_hash)
     extra: dict = {}
-    if portal_password:
-        extra["portal_password_plain"] = portal_password
     if business_type.strip():
         extra["business_type"] = business_type.strip()
     if google_account_id.strip():
@@ -1305,6 +1599,7 @@ async def admin_create_client(
         extra["ads_customer_id"] = ads_api.normalize_customer_id(ads_customer_id)
     if extra:
         await update_client(client["id"], extra)
+    await _log(request, "Added client", client_id=client["id"], detail=name)
     return RedirectResponse("/admin/clients", status_code=302)
 
 
@@ -1336,10 +1631,14 @@ async def admin_update_client(
     }
     if webhook_secret.strip():
         updates["webhook_secret"] = webhook_secret.strip()
+    portal_password = portal_password.strip()
+    if portal_password and len(portal_password) < 10:
+        raise HTTPException(status_code=400, detail="Portal passwords need at least 10 characters.")
     if portal_password:
         updates["portal_password"] = bcrypt.hashpw(portal_password.encode(), bcrypt.gensalt()).decode()
-        updates["portal_password_plain"] = portal_password
     await update_client(client_id, updates)
+    if portal_password:
+        await _log(request, "Set client portal password", client_id=client_id)
     return RedirectResponse("/admin/clients", status_code=302)
 
 
@@ -1347,7 +1646,9 @@ async def admin_update_client(
 async def admin_delete_client(request: Request, client_id: int, _csrf: None = Depends(_csrf_form)):
     if not _is_admin(request):
         return RedirectResponse("/admin/login", status_code=302)
+    gone = await get_client(client_id)
     await delete_client(client_id)
+    await _log(request, "Deleted client", detail=(gone or {}).get("name") or str(client_id))
     return RedirectResponse("/admin/clients", status_code=302)
 
 
@@ -1442,6 +1743,7 @@ async def toggle_client_active(request: Request, client_id: int, _csrf: None = D
     if not client:
         raise HTTPException(status_code=404)
     await update_client(client_id, {"is_active": 0 if client.get("is_active", 1) else 1})
+    await _log(request, "Paused client" if client.get("is_active", 1) else "Reactivated client", client_id=client_id)
     return RedirectResponse("/admin/dashboard", status_code=302)
 
 
@@ -1509,6 +1811,7 @@ async def scan_all_clients(request: Request, background_tasks: BackgroundTasks, 
     if not eligible:
         raise HTTPException(status_code=400, detail="No clients have a lead list URL configured.")
     background_tasks.add_task(_scan_all_clients_task, eligible)
+    await _log(request, "Started Scan All", detail=f"{len(eligible)} client(s)")
     return {"message": f"Scanning {len(eligible)} client(s) in background.", "total": len(eligible)}
 
 
@@ -1969,11 +2272,14 @@ async def send_google_feedback(request: Request, lead_id: str, _csrf: None = Dep
             logger.warning(f"[{client['slug']}] Lead {lead_id}: rating not sent: {e}")
             raise HTTPException(status_code=502, detail=f"Google didn't accept the rating: {e}")
         record = {"answer": answer, "reason": reason, "comment": comment, "credit_decision": decision,
+                  "sent_by": (_current_admin(request) or {}).get("name"),
                   # Eastern, like the other displayed times (fmt_call_date shows it as-is).
                   "sent_at": _datetime.now(_EASTERN).replace(tzinfo=None).isoformat(timespec="seconds")}
         await update_lead(client["id"], lead_id, {"google_feedback_json": json.dumps(record),
                                                   "google_feedback_submitted": 1})
         logger.info(f"[{client['slug']}] Lead {lead_id}: rated {answer}/{reason} in Google → {decision}")
+        await _log(request, "Rated lead in Google", client_id=client["id"], lead_id=lead_id,
+                   detail=f"{answer}{' / ' + reason if reason else ''} → {decision}")
     finally:
         _rating_in_flight.discard(key)
     return {**record, "credit_label": lead_feedback.CREDIT_DECISIONS.get(decision, decision)}
@@ -1993,6 +2299,7 @@ async def remove_lead(request: Request, lead_id: str, _csrf: None = Depends(_csr
     if lead.get("audio_path"):
         Path(lead["audio_path"]).unlink(missing_ok=True)
     await delete_lead(client["id"], lead_id)
+    await _log(request, "Deleted lead", client_id=client["id"], lead_id=lead_id)
     return {"message": f"Lead {lead_id} deleted"}
 
 

@@ -99,6 +99,9 @@ ALTER TABLE leads ADD COLUMN IF NOT EXISTS spam_reasons TEXT;
 -- JSON list of {check, status, detail} describing every spam signal evaluated.
 ALTER TABLE leads ADD COLUMN IF NOT EXISTS spam_signals TEXT;
 ALTER TABLE clients ADD COLUMN IF NOT EXISTS portal_password_plain TEXT;
+-- Portal passwords used to be kept readable here as well as hashed. No longer
+-- written or shown; clear any old copies (portal_password keeps the hash).
+UPDATE clients SET portal_password_plain = NULL WHERE portal_password_plain IS NOT NULL;
 ALTER TABLE clients ADD COLUMN IF NOT EXISTS last_synced_at TEXT;
 ALTER TABLE clients ADD COLUMN IF NOT EXISTS last_sync_new_leads INTEGER;
 ALTER TABLE clients ADD COLUMN IF NOT EXISTS webhook_url TEXT;
@@ -163,6 +166,33 @@ CREATE TABLE IF NOT EXISTS account_notes (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_account_notes_client ON account_notes (client_id, note_date);
+
+-- Team members allowed into the admin. They sign in with "Sign in with Google"
+-- using this email; the shared ADMIN_PASSWORD only works during first-time
+-- setup or recovery. session_version is bumped to sign a person out everywhere.
+CREATE TABLE IF NOT EXISTS admin_users (
+    id              SERIAL PRIMARY KEY,
+    email           TEXT    NOT NULL UNIQUE,
+    name            TEXT    NOT NULL,
+    is_active       INTEGER NOT NULL DEFAULT 1,
+    session_version INTEGER NOT NULL DEFAULT 1,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_login_at   TIMESTAMPTZ
+);
+
+-- Who did what in the admin: logins, ratings sent to Google, client and
+-- lead changes, team changes. admin_name is copied so entries survive renames.
+CREATE TABLE IF NOT EXISTS activity_log (
+    id             SERIAL PRIMARY KEY,
+    at             TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    admin_user_id  INTEGER,
+    admin_name     TEXT,
+    action         TEXT    NOT NULL,
+    client_id      INTEGER,
+    lead_id        TEXT,
+    detail         TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_activity_log_at ON activity_log (at DESC);
 """
 
 # Key under which the Google/Playwright auth state JSON is stored.
@@ -643,3 +673,72 @@ async def get_daily_metrics(client_id: int, start: str, end: str) -> dict[str, i
             client_id, start, end,
         )
         return {r["date"]: r["impressions"] for r in rows}
+
+
+# ── Admin users + activity log ────────────────────────────────────────────────
+
+_ADMIN_USER_COLS = "id, email, name, is_active, session_version, created_at, last_login_at"
+
+
+async def list_admin_users() -> list[dict]:
+    async with _get_pool().acquire() as conn:
+        rows = await conn.fetch(f"SELECT {_ADMIN_USER_COLS} FROM admin_users ORDER BY is_active DESC, name")
+        return [dict(r) for r in rows]
+
+
+async def get_admin_user_by_email(email: str) -> Optional[dict]:
+    async with _get_pool().acquire() as conn:
+        row = await conn.fetchrow(f"SELECT {_ADMIN_USER_COLS} FROM admin_users WHERE lower(email) = lower($1)", email)
+        return dict(row) if row else None
+
+
+async def get_admin_user(user_id: int) -> Optional[dict]:
+    async with _get_pool().acquire() as conn:
+        row = await conn.fetchrow(f"SELECT {_ADMIN_USER_COLS} FROM admin_users WHERE id = $1", user_id)
+        return dict(row) if row else None
+
+
+async def create_admin_user(email: str, name: str) -> int:
+    async with _get_pool().acquire() as conn:
+        return await conn.fetchval(
+            "INSERT INTO admin_users (email, name) VALUES (lower($1), $2) RETURNING id", email, name)
+
+
+async def update_admin_user(user_id: int, updates: dict) -> None:
+    """Only these columns may be changed; bump_session signs the person out everywhere."""
+    allowed = {"name", "is_active"}
+    sets, vals = [], [user_id]
+    for k, v in updates.items():
+        if k == "bump_session" and v:
+            sets.append("session_version = session_version + 1")
+        elif k in allowed:
+            vals.append(v)
+            sets.append(f"{k} = ${len(vals)}")
+    if not sets:
+        return
+    async with _get_pool().acquire() as conn:
+        await conn.execute(f"UPDATE admin_users SET {', '.join(sets)} WHERE id = $1", *vals)
+
+
+async def touch_admin_login(user_id: int) -> None:
+    async with _get_pool().acquire() as conn:
+        await conn.execute("UPDATE admin_users SET last_login_at = NOW() WHERE id = $1", user_id)
+
+
+async def log_activity(admin_user_id: Optional[int], admin_name: Optional[str], action: str,
+                       client_id: Optional[int] = None, lead_id: Optional[str] = None,
+                       detail: Optional[str] = None) -> None:
+    async with _get_pool().acquire() as conn:
+        await conn.execute(
+            """INSERT INTO activity_log (admin_user_id, admin_name, action, client_id, lead_id, detail)
+               VALUES ($1, $2, $3, $4, $5, $6)""",
+            admin_user_id, admin_name, action, client_id, lead_id, detail)
+
+
+async def list_activity(limit: int = 200) -> list[dict]:
+    async with _get_pool().acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT a.at, a.admin_name, a.action, a.lead_id, a.detail, c.name AS client_name
+               FROM activity_log a LEFT JOIN clients c ON c.id = a.client_id
+               ORDER BY a.at DESC LIMIT $1""", limit)
+        return [dict(r) for r in rows]

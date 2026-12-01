@@ -195,6 +195,9 @@
         {% block nav_extra %}{% endblock %}
 
         {% if not portal_mode %}
+        <a href="/admin/team" class="btn btn-sm btn-light" title="Team logins and activity log">
+          <i class="bi bi-people me-1"></i>{{ current_admin.name if current_admin and current_admin.id else 'Team' }}
+        </a>
         <form method="post" action="/admin/logout" class="m-0">
           <input type="hidden" name="csrf_token">
           <button type="submit" class="btn btn-sm btn-light">
@@ -208,6 +211,13 @@
   </nav>
 
   <div class="container-fluid py-4 px-4">
+    {% if not portal_mode and shared_admin_session %}
+    <div class="alert alert-warning py-2 small d-flex align-items-center gap-2">
+      <i class="bi bi-exclamation-triangle"></i>
+      <span>You're signed in with the shared admin password. <a href="/admin/team" class="alert-link">Create personal logins</a>
+      so each person signs in as themselves; the shared password stops working once the first login exists.</span>
+    </div>
+    {% endif %}
     {% block content %}{% endblock %}
   </div>
 

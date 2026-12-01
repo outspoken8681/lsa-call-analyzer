@@ -53,7 +53,14 @@
           </div>
           <div class="mb-3">
             <label class="form-label small fw-medium">Portal Password <span class="text-muted fw-normal">(leave blank to disable portal)</span></label>
-            <input type="password" name="portal_password" class="form-control form-control-sm">
+            <div class="input-group input-group-sm">
+              <input type="text" name="portal_password" class="form-control form-control-sm" autocomplete="off" minlength="10"
+                     placeholder="At least 10 characters">
+              <button type="button" class="btn btn-outline-secondary btn-sm" onclick="genPortalPassword(this)">
+                <i class="bi bi-arrow-repeat me-1"></i>Generate
+              </button>
+            </div>
+            <div class="form-text">Copy it before saving: it's stored encrypted and can't be shown again.</div>
           </div>
           <button type="submit" class="btn btn-primary btn-sm w-100">Add Client</button>
         </form>
@@ -165,7 +172,14 @@
             </div>
             <div class="col-sm-8">
               <label class="form-label small fw-medium">New Portal Password <span class="text-muted fw-normal">(leave blank to keep current)</span></label>
-              <input type="password" name="portal_password" class="form-control form-control-sm">
+              <div class="input-group input-group-sm">
+              <input type="text" name="portal_password" class="form-control form-control-sm" autocomplete="off" minlength="10"
+                     placeholder="Leave blank to keep the current password">
+              <button type="button" class="btn btn-outline-secondary btn-sm" onclick="genPortalPassword(this)">
+                <i class="bi bi-arrow-repeat me-1"></i>Generate
+              </button>
+            </div>
+            <div class="form-text">Copy it before saving: it's stored encrypted and can't be shown again.</div>
             </div>
             <div class="col-sm-4 d-flex align-items-end">
               <button type="submit" class="btn btn-sm btn-outline-primary w-100">Save</button>
@@ -175,9 +189,7 @@
             <div class="col-12">
               <small class="text-muted">
                 <i class="bi bi-globe me-1"></i>Portal: <a href="{{ portal_url }}" target="_blank">{{ portal_url }}</a>
-                {% if client.portal_password_plain %}
-                  &nbsp;&middot;&nbsp;<i class="bi bi-key me-1"></i>Password: <code>{{ client.portal_password_plain }}</code>
-                {% endif %}
+                &nbsp;&middot;&nbsp;<i class="bi bi-key me-1"></i>Password set (hidden; set a new one to share it again)
               </small>
             </div>
             {% endif %}
@@ -195,6 +207,16 @@
 <script>
 {% include "_scan_all_js.html" %}
 
+
+function genPortalPassword(btn) {
+  // 14 characters, no look-alikes (0/O, 1/l/I), easy to read out over the phone.
+  const chars = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const arr = new Uint32Array(14);
+  crypto.getRandomValues(arr);
+  const input = btn.closest('.input-group').querySelector('input[name="portal_password"]');
+  input.value = Array.from(arr, n => chars[n % chars.length]).join('');
+  input.select();
+}
 
 function genWebhookSecret(clientId) {
   const arr = new Uint8Array(32);

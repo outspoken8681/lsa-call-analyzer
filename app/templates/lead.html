@@ -200,7 +200,7 @@
       <div class="card-body">
         <h6 class="fw-semibold mb-1"><i class="bi bi-star-half me-1"></i>Rate in Google</h6>
         {% if gr.sent %}
-          <div class="small text-muted mb-2">Sent {{ gr.sent.sent_at | fmt_call_date }}</div>
+          <div class="small text-muted mb-2">Sent {{ gr.sent.sent_at | fmt_call_date }}{% if gr.sent.sent_by %} by {{ gr.sent.sent_by }}{% endif %}</div>
           <div><strong>{{ gr.sent.answer_label }}</strong>{% if gr.sent.reason_label %} · {{ gr.sent.reason_label }}{% endif %}</div>
           {% if gr.sent.comment %}<div class="small text-muted mt-1">"{{ gr.sent.comment }}"</div>{% endif %}
           <div class="small mt-2"><i class="bi bi-cash-coin me-1"></i>{{ gr.sent.credit_label }}</div>

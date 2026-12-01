@@ -406,7 +406,6 @@ async def main() -> None:
         "is_demo": 1,
         "business_type": "personal injury law firm",
         "google_account_id": "5550000000",
-        "portal_password_plain": PORTAL_PASSWORD,
         "r30_leads": len(charged),
         "r30_spend": spend,
         "r30_updated_at": now.isoformat(timespec="seconds"),
