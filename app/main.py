@@ -65,6 +65,7 @@ from app.database import (
     upsert_daily_metric,
     upsert_lead,
     set_client_offboarding,
+    get_client_setup_stats,
     list_admin_users,
     get_admin_user,
     get_admin_user_by_email,
@@ -1624,12 +1625,58 @@ async def admin_team_sign_out(request: Request, user_id: int, _csrf: None = Depe
 
 # ── Admin: client management ──────────────────────────────────────────────────
 
+def _manager_account_id() -> str:
+    """The Google Ads manager (MCC) id, formatted 123-456-7890, for onboarding hints."""
+    d = ads_api.normalize_customer_id(os.getenv("GOOGLE_ADS_LOGIN_CUSTOMER_ID")) or ""
+    return f"{d[:3]}-{d[3:6]}-{d[6:]}" if len(d) == 10 else (d or "your manager account")
+
+
+def _setup_checklist(client: dict, stats: dict, manager: str) -> list[dict] | None:
+    """What a client still needs before it's fully onboarded (None = not applicable:
+    demo, paused or offboarded clients)."""
+    if client.get("is_demo") or not client.get("is_active", 1) or client.get("offboarded_at"):
+        return None
+    synced = _parse_eastern(client.get("last_synced_at"))
+    fresh = bool(synced and _datetime.now(_EASTERN) - synced < timedelta(hours=26))
+    analyzed, stuck = stats.get("analyzed", 0), stats.get("unfinished_recent", 0)
+    return [
+        {"label": "Linked to Google Ads", "done": bool(ads_api.normalize_customer_id(client.get("ads_customer_id"))),
+         "hint": f"Link the client's account under the manager account {manager} in Google Ads, then enter its "
+                 f"customer ID below (or leave it blank to be matched from the client's leads)."},
+        {"label": "Business type described", "done": bool((client.get("business_type") or "").strip()),
+         "hint": "Describe the business below, e.g. \"Roofing and siding contractor\"; it guides transcription and lead scoring."},
+        {"label": "Synced in the last day", "done": fresh,
+         "hint": "Run Scan All Accounts, or wait for the next sync (every 2 hours, 8 AM to 8 PM Eastern)."
+                 if not synced else f"Last sync {synced:%b %-d, %-I:%M %p}. Check the Agency dashboard for a sync alert."},
+        {"label": "Leads analyzed", "done": analyzed > 0 and stuck == 0,
+         "hint": "No leads analyzed yet; they appear after the first sync that finds leads." if analyzed == 0
+                 else f"{stuck} recent lead(s) not analyzed yet; see the Agency dashboard for the cause."},
+        {"label": "Client portal set up", "done": bool(client.get("portal_password")),
+         "hint": "Set a portal password below so the client can see their leads. Share it by phone, not email."},
+    ]
+
+
+def _parse_eastern(value) -> _datetime | None:
+    if not value:
+        return None
+    try:
+        return _datetime.fromisoformat(str(value)[:19]).replace(tzinfo=_EASTERN)
+    except ValueError:
+        return None
+
+
 @app.get("/admin/clients", response_class=HTMLResponse)
 async def admin_clients(request: Request):
     if not _is_admin(request):
         return RedirectResponse("/admin/login", status_code=302)
     ctx = await _admin_context(request)
-    return templates.TemplateResponse(request, "admin_clients.html", ctx)
+    since = (_datetime.now(_EASTERN) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S")
+    stats = await get_client_setup_stats(since)
+    manager = _manager_account_id()
+    setup = {c["id"]: _setup_checklist(c, stats.get(c["id"], {}), manager) for c in ctx["all_clients"]}
+    gaps = [c["name"] for c in ctx["all_clients"] if setup.get(c["id"]) and not all(i["done"] for i in setup[c["id"]])]
+    return templates.TemplateResponse(request, "admin_clients.html", {
+        **ctx, "setup": setup, "setup_gaps": gaps, "manager_account": manager})
 
 
 @app.post("/admin/clients")

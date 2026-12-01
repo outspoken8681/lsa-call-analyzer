@@ -18,13 +18,30 @@
 
 {% include "_scan_all_progress.html" %}
 
+{% if setup_gaps %}
+<div class="alert alert-warning small py-2 mb-4">
+  <i class="bi bi-list-check me-1"></i><strong>{{ setup_gaps | length }} client{{ 's' if setup_gaps | length != 1 }} not fully set up:</strong>
+  {{ setup_gaps | join(', ') }}. See the checklist on each card below.
+</div>
+{% endif %}
+
 <div class="row g-4">
 
   <!-- Add client form -->
   <div class="col-lg-4">
     <div class="card border-0 shadow-sm">
       <div class="card-body">
-        <h6 class="fw-semibold mb-3"><i class="bi bi-plus-circle me-2 text-primary"></i>Add Client</h6>
+        <h6 class="fw-semibold mb-2"><i class="bi bi-plus-circle me-2 text-primary"></i>Add Client</h6>
+        <details class="small mb-3">
+          <summary class="text-muted">New client in 5 steps</summary>
+          <ol class="ps-3 mt-2 mb-0 text-muted">
+            <li>In Google Ads, link the client's account under the manager account <span class="font-monospace">{{ manager_account }}</span> and have them accept.</li>
+            <li>Add the client here with a short business description (it guides transcription and scoring).</li>
+            <li>Enter its Google Ads customer ID, or leave it blank to be matched from its leads.</li>
+            <li>Run <strong>Scan All Accounts</strong> and check its leads come through analyzed.</li>
+            <li>Generate a portal password and give it to the client by phone.</li>
+          </ol>
+        </details>
         <form method="post" action="/admin/clients">
           <input type="hidden" name="csrf_token">
           <div class="mb-2">
@@ -121,6 +138,23 @@
             {% endif %}
           </div>
         </div>
+        {% set checks = setup.get(client.id) if setup else none %}
+        {% if checks %}
+        {% set done = checks | selectattr('done') | list | length %}
+        <details class="small mb-3" {% if done < checks | length %}open{% endif %}>
+          <summary class="{{ 'text-success' if done == checks | length else 'text-warning-emphasis' }}">
+            <i class="bi {{ 'bi-check-circle-fill' if done == checks | length else 'bi-exclamation-circle' }} me-1"></i>Setup: {{ done }} of {{ checks | length }} done
+          </summary>
+          <ul class="list-unstyled mt-2 mb-0">
+            {% for c in checks %}
+            <li class="d-flex gap-2 mb-1">
+              <i class="bi {{ 'bi-check-lg text-success' if c.done else 'bi-x-lg text-danger' }}"></i>
+              <span>{{ c.label }}{% if not c.done %}<span class="d-block text-muted">{{ c.hint }}</span>{% endif %}</span>
+            </li>
+            {% endfor %}
+          </ul>
+        </details>
+        {% endif %}
         {% if client.offboarded_at %}
         <div class="alert alert-warning small py-2 d-flex flex-wrap align-items-center gap-2">
           <i class="bi bi-hourglass-split"></i>

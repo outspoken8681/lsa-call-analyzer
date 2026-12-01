@@ -843,3 +843,17 @@ async def get_clients_due_for_deletion() -> list[dict]:
         rows = await conn.fetch(
             "SELECT * FROM clients WHERE delete_after IS NOT NULL AND delete_after <= NOW()")
         return [dict(r) for r in rows]
+
+
+async def get_client_setup_stats(since_call_date: str) -> dict[int, dict]:
+    """Per client: leads analyzed in total, and recent leads (called on/after
+    since_call_date) not analyzed yet. For the Clients page setup checklist."""
+    async with _get_pool().acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT client_id,
+                      COUNT(*) FILTER (WHERE analysis_status = 'completed') AS analyzed,
+                      COUNT(*) FILTER (WHERE call_date >= $1
+                                       AND analysis_status IS DISTINCT FROM 'completed') AS unfinished_recent
+               FROM leads GROUP BY client_id""",
+            since_call_date)
+        return {r["client_id"]: dict(r) for r in rows}
