@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 
 from openai import AsyncOpenAI
 
+from app import usage
 from app.timeutil import fmt_lead_time
 
 logger = logging.getLogger(__name__)
@@ -91,6 +92,7 @@ async def analyze_transcript(transcript: str, lead_metadata: dict = None) -> dic
             temperature=0.2,
         )
 
+        await usage.chat(response)
         raw = response.choices[0].message.content
         result = json.loads(raw)
 
@@ -142,6 +144,7 @@ async def extract_contact_name(transcript: str, lead_metadata: dict = None) -> s
             max_tokens=64,
             temperature=0,
         )
+        await usage.chat(response)
         result = json.loads(response.choices[0].message.content)
         name = result.get("contact_name")
         return name.strip() if name else None

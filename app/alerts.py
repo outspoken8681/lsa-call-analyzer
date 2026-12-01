@@ -12,6 +12,7 @@ credits for two weeks before anyone noticed. These checks run every 30 minutes
   client_stale:<id> one client hasn't synced in over a day
   quiet:<id>        a normally busy account has had no leads for QUIET_DAYS
   ipqs_credits      IPQS phone lookups paused for lack of credits
+  openai_budget_*   OpenAI spend this month past 80% / 100% of the Costs page budget
 
 One email per run lists new problems, daily reminders for ongoing ones, and
 problems that cleared. State lives in app_settings ("alert_state"), so
@@ -42,6 +43,8 @@ from zoneinfo import ZoneInfo
 
 from app import phone_lookup
 from app.timeutil import lead_time, utc_floor
+from app import usage
+from app.database import get_openai_cost_since
 from app.database import (get_client_lead_activity, get_setting, get_unfinished_recent_leads,
                           set_setting)
 
@@ -283,6 +286,22 @@ async def collect_problems(sync_enabled: bool, now: datetime | None = None) -> l
         problems.append(_p("ipqs_credits", "IPQS phone reputation checks are paused",
                            f"IPQS said: {phone_lookup.block_reason() or 'quota reached'}. Spam scoring still runs "
                            f"on transcripts; number reputation is skipped until credits return."))
+
+    # 5) OpenAI spend this month against the budget set on the Costs page.
+    try:
+        budget = (await usage.settings())["openai_monthly_budget"]
+        spent = await get_openai_cost_since(now_et.date().replace(day=1))
+    except Exception as e:
+        logger.warning(f"[alerts] OpenAI budget check failed: {e}")
+        budget = spent = 0
+    if budget > 0 and spent >= 0.8 * budget:
+        over = spent >= budget
+        problems.append(_p("openai_budget_100" if over else "openai_budget_80",
+                           f"OpenAI spend this month is {'over' if over else 'near'} budget "
+                           f"(${spent:,.2f} of ${budget:,.2f})",
+                           "Estimated from the app's own usage records. Check the Costs page for which client, "
+                           "and that nothing is re-processing leads over and over. Raise the budget there "
+                           "if the growth is expected.", "critical" if over else "warning"))
     return problems
 
 

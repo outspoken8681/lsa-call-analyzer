@@ -13,6 +13,7 @@ Production runs on Railway at `lsa.tripletakemarketing.com` (behind Cloudflare) 
 - **Client portal:** each client sees only its own leads.
 - **Alerts:** emails the team when OpenAI refuses work, leads get stuck, a sync fails or an account goes quiet.
 - **Retention:** personal data is removed 13 months after a call; offboarded clients are deleted after 30 days.
+- **Costs:** every paid API call (transcription, AI, phone checks) is recorded per client; the Costs page shows cost per client and per lead, and the team is emailed when OpenAI spend nears the monthly budget set there.
 
 ## Run it locally
 
@@ -38,6 +39,8 @@ app/
   lead_feedback.py  "Rate this lead" answers and suggestions
   alerts.py         Problem checks and alert emails (Postmark)
   retention.py      13-month retention and offboarding deletion
+  usage.py          Per-client API usage and cost records
+  timeutil.py       Lead times: stored in UTC, shown in Eastern
   r2.py             Cloudflare R2 recording storage
   webhook.py        Per-client CRM webhook
   database.py       PostgreSQL (asyncpg)

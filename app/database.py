@@ -160,6 +160,20 @@ CREATE TABLE IF NOT EXISTS app_settings (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- What each client costs to run: paid API calls per client per Eastern day
+-- (client_id 0 = not tied to a client). No foreign key: cost history outlives
+-- an offboarded client.
+CREATE TABLE IF NOT EXISTS api_usage (
+    day        DATE    NOT NULL,
+    client_id  INTEGER NOT NULL,
+    service    TEXT    NOT NULL,          -- transcription | ai | phone_check
+    calls      INTEGER NOT NULL DEFAULT 0,
+    units      NUMERIC NOT NULL DEFAULT 0, -- audio minutes | tokens | lookups
+    cost_usd   NUMERIC NOT NULL DEFAULT 0,
+    estimated  BOOLEAN NOT NULL DEFAULT FALSE, -- backfilled from stored leads
+    PRIMARY KEY (day, client_id, service)
+);
+
 CREATE TABLE IF NOT EXISTS daily_metrics (
     client_id   INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
     date        TEXT    NOT NULL,         -- YYYY-MM-DD (Eastern business day)
@@ -494,6 +508,97 @@ async def get_webhook_deliveries_for_lead(client_id: int, lead_id: str) -> list[
             client_id, lead_id,
         )
         return [dict(r) for r in rows]
+
+
+# ── API usage and costs ───────────────────────────────────────────────────────
+
+async def add_api_usage(day, client_id: int, service: str, units: float, cost: float) -> None:
+    async with _get_pool().acquire() as conn:
+        await conn.execute(
+            """INSERT INTO api_usage (day, client_id, service, calls, units, cost_usd)
+               VALUES ($1, $2, $3, 1, $4, $5)
+               ON CONFLICT (day, client_id, service) DO UPDATE
+               SET calls = api_usage.calls + 1, units = api_usage.units + EXCLUDED.units,
+                   cost_usd = api_usage.cost_usd + EXCLUDED.cost_usd""",
+            day, client_id, service, units, cost)
+
+
+async def get_api_usage(since_day) -> list[dict]:
+    """Per client and service since an Eastern day: calls, units, cost, any estimated rows."""
+    async with _get_pool().acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT client_id, service, SUM(calls)::int AS calls, SUM(units)::float AS units,
+                      SUM(cost_usd)::float AS cost, BOOL_OR(estimated) AS estimated
+               FROM api_usage WHERE day >= $1 GROUP BY client_id, service""", since_day)
+        return [dict(r) for r in rows]
+
+
+async def get_phone_checks_by_day(since_day) -> dict:
+    """All clients' IPQS lookups per Eastern day (the allowance is account-wide)."""
+    async with _get_pool().acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT day, SUM(calls)::int AS n FROM api_usage
+               WHERE service = 'phone_check' AND day >= $1 GROUP BY day""", since_day)
+        return {r["day"]: r["n"] for r in rows}
+
+
+async def get_openai_cost_since(since_day) -> float:
+    async with _get_pool().acquire() as conn:
+        return float(await conn.fetchval(
+            """SELECT COALESCE(SUM(cost_usd), 0) FROM api_usage
+               WHERE service IN ('transcription', 'ai') AND day >= $1""", since_day))
+
+
+async def get_lead_counts_since(since_call_date: str) -> dict[int, int]:
+    """Leads per client called on/after since_call_date (naive-UTC text, as stored)."""
+    async with _get_pool().acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT client_id, COUNT(*) AS n FROM leads WHERE call_date >= $1 GROUP BY client_id",
+            since_call_date)
+        return {r["client_id"]: r["n"] for r in rows}
+
+
+async def backfill_api_usage(since_call_date: str, prices: dict) -> int:
+    """One-time: estimate past usage from stored leads so the Costs page has history
+    from day one. Guarded by an app_settings flag in the same transaction; rows are
+    marked estimated. Transcription = Google's call length; AI = transcript length
+    as tokens (about 4 characters each) through labeling, analysis and naming;
+    phone checks = leads with a reputation result."""
+    async with _get_pool().acquire() as conn:
+        async with conn.transaction():
+            first = await conn.fetchval(
+                """INSERT INTO app_settings (key, value, updated_at) VALUES ('api_usage_backfilled', '1', NOW())
+                   ON CONFLICT (key) DO NOTHING RETURNING key""")
+            if not first:
+                return 0
+            day = f"({SQL_EASTERN_DAY})::date"
+            phone = "COALESCE(lead_type, 'phone') <> 'message'"
+            # tokens in/out per lead: labeling (phone only) in = text + 250, out = text;
+            # analysis in = text + 1500, out = 300; naming in = text + 60, out = 15.
+            tin = f"(CASE WHEN {phone} THEN LENGTH(transcript)/4.0 + 250 ELSE 0 END + 2 * LENGTH(transcript)/4.0 + 1560)"
+            tout = f"(CASE WHEN {phone} THEN LENGTH(transcript)/4.0 ELSE 0 END + 315)"
+            status = await conn.execute(f"""
+                INSERT INTO api_usage (day, client_id, service, calls, units, cost_usd, estimated)
+                SELECT {day}, client_id, 'transcription', COUNT(*),
+                       SUM(COALESCE(call_duration_seconds, 0)) / 60.0,
+                       SUM(COALESCE(call_duration_seconds, 0)) / 60.0 * $2, TRUE
+                FROM leads WHERE call_date >= $1 AND {phone} AND transcription_status = 'completed'
+                  AND client_id IN (SELECT id FROM clients WHERE is_demo = 0)
+                GROUP BY 1, 2
+                UNION ALL
+                SELECT {day}, client_id, 'ai', COUNT(*) * 2, SUM({tin} + {tout}),
+                       SUM({tin}) * $3 + SUM({tout}) * $4, TRUE
+                FROM leads WHERE call_date >= $1 AND analysis_status = 'completed' AND transcript IS NOT NULL
+                  AND client_id IN (SELECT id FROM clients WHERE is_demo = 0)
+                GROUP BY 1, 2
+                UNION ALL
+                SELECT {day}, client_id, 'phone_check', COUNT(*), COUNT(*), 0, TRUE
+                FROM leads WHERE call_date >= $1 AND phone_lookup_json IS NOT NULL
+                  AND client_id IN (SELECT id FROM clients WHERE is_demo = 0)
+                GROUP BY 1, 2
+                ON CONFLICT (day, client_id, service) DO NOTHING""",
+                since_call_date, prices["transcribe_min"], prices["mini_in"], prices["mini_out"])
+            return int(status.split()[-1])
 
 
 async def convert_demo_call_dates_to_utc() -> int:

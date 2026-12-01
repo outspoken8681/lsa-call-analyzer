@@ -54,6 +54,11 @@ from app.database import (
     delete_account_note,
     get_agency_stats,
     convert_demo_call_dates_to_utc,
+    backfill_api_usage,
+    get_api_usage,
+    get_lead_counts_since,
+    get_openai_cost_since,
+    get_phone_checks_by_day,
     get_max_lead_date,
     shift_client_dates,
     init_db,
@@ -90,6 +95,7 @@ from app import lead_feedback
 from app import alerts
 from app import retention
 from app import digest
+from app import usage
 from app.timeutil import fmt_lead_time, lead_day, lead_time, utc_floor
 from app.r2 import delete_audio as r2_delete
 from app.r2 import get_audio_bytes as r2_get_audio, upload_audio as r2_upload
@@ -426,6 +432,15 @@ async def lifespan(app: FastAPI):
         logger.warning("[phone-lookup] IPQS_API_KEY not set in this environment — "
                        "caller reputation checks are DISABLED.")
     await _roll_demo_dates()   # also catch up immediately on boot
+    try:
+        n = await backfill_api_usage(
+            utc_floor(_datetime.now(_EASTERN).date() - timedelta(days=90)),
+            {"transcribe_min": usage.TRANSCRIBE_PER_MIN, "mini_in": usage.MINI_IN_PER_TOKEN,
+             "mini_out": usage.MINI_OUT_PER_TOKEN})
+        if n:
+            logger.info(f"[usage] Estimated {n} day(s) of past API usage from stored leads.")
+    except Exception as e:
+        logger.warning(f"[usage] Backfill failed: {e}")
     yield
     if _scheduler.running:
         _scheduler.shutdown(wait=False)
@@ -587,6 +602,7 @@ def _from_json(text):
 templates.env.filters["from_json"] = _from_json
 
 
+@usage.for_client
 async def _score_spam(client_id: int, lead_id: str) -> None:
     """
     Best-effort caller/spam rating for an analysed lead. Never raises.
@@ -819,6 +835,7 @@ async def _drip_phone_lookups(max_lookups: int = 20) -> None:
         logger.warning(f"[spam] Lookup drip failed: {e}")
 
 
+@usage.for_client
 async def _process_lead(client_id: int, lead_id: str):
     """Full pipeline: scrape → (transcribe if phone) → analyze."""
     lead = await get_lead(client_id, lead_id)
@@ -865,7 +882,8 @@ async def _process_lead(client_id: int, lead_id: str):
             })
             return
         await update_lead(client_id, lead_id, {"transcription_status": "in_progress"})
-        transcription_result = await transcribe_audio(audio_path, client.get("business_type"))
+        transcription_result = await transcribe_audio(audio_path, client.get("business_type"),
+                                                    lead.get("call_duration_seconds"))
         await update_lead(client_id, lead_id, transcription_result)
         if transcription_result.get("transcription_status") != "completed":
             return
@@ -1118,6 +1136,7 @@ async def _capture_account_summary(client: dict) -> None:
         return
 
 
+@usage.for_client
 async def _transcribe_and_analyze(client_id: int, lead_id: str):
     lead = await get_lead(client_id, lead_id)
     if not lead:
@@ -1132,7 +1151,8 @@ async def _transcribe_and_analyze(client_id: int, lead_id: str):
             return
         client = await get_client(client_id)
         await update_lead(client_id, lead_id, {"transcription_status": "in_progress"})
-        result = await transcribe_audio(audio_path, (client or {}).get("business_type"))
+        result = await transcribe_audio(audio_path, (client or {}).get("business_type"),
+                                       lead.get("call_duration_seconds"))
         await update_lead(client_id, lead_id, result)
         if result.get("transcription_status") != "completed":
             return
@@ -1498,6 +1518,97 @@ async def admin_alerts_test(request: Request, _csrf: None = Depends(_csrf_form))
         return await _team_page(request, error=f"Test email failed: {e}", status_code=400)
     await _log(request, "Sent test alert email", detail=", ".join(alerts.recipients()))
     return await _team_page(request, notice=f"Test email sent to {', '.join(alerts.recipients())}.")
+
+
+# ── Costs ─────────────────────────────────────────────────────────────────────
+
+_COST_SETTINGS = {  # form field -> (label, min, max)
+    "fixed_monthly_costs": ("Fixed monthly costs", 0, 100000),
+    "openai_monthly_budget": ("OpenAI monthly budget", 0, 100000),
+    "ipqs_daily_limit": ("IPQS daily lookups", 0, 1000000),
+    "ipqs_cost_per_lookup": ("IPQS cost per lookup", 0, 10),
+}
+
+
+async def _costs_page(request: Request, error: str | None = None, notice: str | None = None,
+                      status_code: int = 200):
+    ctx = await _admin_context(request)
+    today = _datetime.now(_EASTERN).date()
+    start = today - timedelta(days=29)
+    st = await usage.settings()
+    lead_counts = await get_lead_counts_since(utc_floor(start))
+    usage_rows = await get_api_usage(start)
+    clients = {c["id"]: c for c in ctx["all_clients"]}
+    active = {cid for cid, c in clients.items()
+              if not c.get("is_demo") and c.get("is_active", 1) and not c.get("offboarded_at")}
+    fixed_share = st["fixed_monthly_costs"] / len(active) if active else 0.0
+
+    per: dict[int, dict] = {}
+    for r in usage_rows:
+        per.setdefault(r["client_id"], {})[r["service"]] = r
+    rows = []
+    for cid in sorted(active | set(per), key=lambda i: (i not in active, (clients.get(i) or {}).get("name", "~"))):
+        if (clients.get(cid) or {}).get("is_demo"):
+            continue
+        u = per.get(cid, {})
+        get = lambda svc, k: (u.get(svc) or {}).get(k) or 0
+        variable = get("transcription", "cost") + get("ai", "cost") + get("phone_check", "cost")
+        share = fixed_share if cid in active else 0.0
+        leads = lead_counts.get(cid, 0)
+        total = variable + share
+        rows.append({
+            "name": (clients.get(cid) or {}).get("name") or ("Not tied to a client" if cid == 0 else "Deleted client"),
+            "active": cid in active, "leads": leads,
+            "minutes": get("transcription", "units"), "transcription": get("transcription", "cost"),
+            "ai": get("ai", "cost"), "phone_checks": get("phone_check", "calls"), "phone": get("phone_check", "cost"),
+            "variable": variable, "fixed": share, "total": total,
+            "per_lead": (total / leads) if leads else None,
+        })
+    totals = {k: sum(r[k] for r in rows) for k in
+              ("leads", "minutes", "transcription", "ai", "phone_checks", "phone", "variable", "fixed", "total")}
+    totals["per_lead"] = totals["total"] / totals["leads"] if totals["leads"] else None
+
+    by_day = await get_phone_checks_by_day(start)
+    month_spent = await get_openai_cost_since(today.replace(day=1))
+    return templates.TemplateResponse(request, "admin_costs.html", {
+        **ctx, "rows": rows, "totals": totals, "settings": st, "error": error, "notice": notice,
+        "estimated": any(r.get("estimated") for r in usage_rows),
+        "active_count": len(active), "start": start, "today": today,
+        "month_spent": month_spent, "budget": st["openai_monthly_budget"],
+        "ipqs": {"avg": sum(by_day.values()) / 30, "max": max(by_day.values(), default=0),
+                 "limit": st["ipqs_daily_limit"], "today": by_day.get(today, 0)},
+        "prices": {"transcribe": usage.TRANSCRIBE_PER_MIN, "mini_in": usage.MINI_IN_PER_TOKEN * 1e6,
+                   "mini_out": usage.MINI_OUT_PER_TOKEN * 1e6},
+    }, status_code=status_code)
+
+
+@app.get("/admin/costs", response_class=HTMLResponse)
+async def admin_costs(request: Request):
+    if not _is_admin(request):
+        return RedirectResponse("/admin/login", status_code=302)
+    return await _costs_page(request)
+
+
+@app.post("/admin/costs")
+async def admin_costs_save(request: Request, _csrf: None = Depends(_csrf_form)):
+    if not _is_admin(request):
+        raise HTTPException(status_code=403)
+    form = await request.form()
+    values = {}
+    for key, (label, lo, hi) in _COST_SETTINGS.items():
+        raw = str(form.get(key, "")).strip().replace("$", "").replace(",", "")
+        try:
+            v = float(raw or 0)
+        except ValueError:
+            return await _costs_page(request, error=f"{label}: enter a number.", status_code=400)
+        if not lo <= v <= hi:
+            return await _costs_page(request, error=f"{label}: enter a number from {lo} to {hi:,}.", status_code=400)
+        values[key] = v
+    for key, v in values.items():
+        await set_setting(key, f"{v:g}")
+    await _log(request, "Changed cost settings",
+               detail=", ".join(f"{_COST_SETTINGS[k][0]} {v:g}" for k, v in values.items()))
+    return await _costs_page(request, notice="Saved.")
 
 
 @app.get("/admin/team", response_class=HTMLResponse)
@@ -2207,6 +2318,7 @@ async def backfill_names(request: Request, background_tasks: BackgroundTasks, _c
     return {"message": "Name backfill started — this may take a minute."}
 
 
+@usage.for_client
 async def _backfill_names_task(client_id: int):
     """
     For every lead:
@@ -2282,7 +2394,8 @@ async def reanalyze_lead(request: Request, lead_id: str, background_tasks: Backg
         raise HTTPException(status_code=400, detail="No transcript yet — run full process first.")
     await update_lead(client["id"], lead_id, {"analysis_status": "pending"})
 
-    async def _reanalyze():
+    @usage.for_client
+    async def _reanalyze(_client_id: int):
         result = await analyze_transcript(lead["transcript"], lead)
         google_name = _best_caller_name(lead)
         if google_name:
@@ -2291,7 +2404,7 @@ async def reanalyze_lead(request: Request, lead_id: str, background_tasks: Backg
         if result.get("analysis_status") == "completed":
             await _score_spam(client["id"], lead_id)
 
-    background_tasks.add_task(_reanalyze)
+    background_tasks.add_task(_reanalyze, client["id"])
     return {"message": "Re-analyzing lead in background."}
 
 

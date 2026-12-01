@@ -18,6 +18,8 @@ from typing import Optional
 
 import httpx
 
+from app import usage
+
 logger = logging.getLogger(__name__)
 
 # httpx logs full request URLs at INFO — ours embed the API key in the path,
@@ -102,6 +104,7 @@ async def lookup_phone_reputation(raw_phone: str | None) -> Optional[dict]:
                 _IPQS_URL.format(key=IPQS_API_KEY, number=digits),
                 params={"country[]": "US"},
             )
+        await usage.phone_check()
         data = r.json()
     except Exception as e:
         logger.warning(f"[phone-lookup] IPQS request failed: {e}")

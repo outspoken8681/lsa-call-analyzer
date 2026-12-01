@@ -6,6 +6,8 @@ from pathlib import Path
 
 from openai import AsyncOpenAI
 
+from app import usage
+
 logger = logging.getLogger(__name__)
 
 client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
@@ -79,6 +81,7 @@ async def _label_speakers(transcript: str, business_type: str | None = None) -> 
             ],
             temperature=0,
         )
+        await usage.chat(response)
         labeled = response.choices[0].message.content.strip()
         if labeled and _labeling_preserved_content(transcript, labeled):
             return labeled
@@ -89,7 +92,8 @@ async def _label_speakers(transcript: str, business_type: str | None = None) -> 
         return transcript
 
 
-async def transcribe_audio(audio_path: str, business_type: str | None = None) -> dict:
+async def transcribe_audio(audio_path: str, business_type: str | None = None,
+                           duration_seconds: float | None = None) -> dict:
     """
     Transcribe an audio file using OpenAI's gpt-transcribe model.
     Returns dict with transcript, transcription_status, and timestamps.
@@ -126,6 +130,7 @@ async def transcribe_audio(audio_path: str, business_type: str | None = None) ->
                 model="gpt-transcribe",
                 file=f,
             )
+        await usage.transcription(response, duration_seconds)
 
         raw_transcript = (response.text or "").strip()
 

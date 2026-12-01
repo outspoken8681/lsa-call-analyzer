@@ -1,0 +1,143 @@
+{% extends "base.html" %}
+{% block title %}Costs — LSA Analyzer{% endblock %}
+{% block content %}
+{% macro usd(v, digits=2) %}{% if v is none %}—{% else %}${{ "{:,.{}f}".format(v, digits) }}{% endif %}{% endmacro %}
+<style>
+  .costs-table td, .costs-table th { white-space: nowrap; }
+  .costs-table td.num, .costs-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
+</style>
+{% if error %}<div class="alert alert-danger py-2 small">{{ error }}</div>{% endif %}
+{% if notice %}<div class="alert alert-success py-2 small">{{ notice }}</div>{% endif %}
+
+<div class="d-flex flex-wrap justify-content-between align-items-end gap-2 mb-3">
+  <div>
+    <h5 class="fw-semibold mb-0"><i class="bi bi-cash-coin me-1"></i>What each client costs to run</h5>
+    <div class="small text-muted">Last 30 days, {{ start.strftime('%b %-d') }} to {{ today.strftime('%b %-d') }}. Paid services only, plus your fixed costs split across {{ active_count }} active client{{ 's' if active_count != 1 }}.</div>
+  </div>
+</div>
+
+<div class="row g-3 mb-4">
+  <div class="col-sm-6 col-lg-3">
+    <div class="card border-0 shadow-sm h-100"><div class="card-body">
+      <div class="small text-muted">Total, last 30 days</div>
+      <div class="fs-4 fw-semibold">{{ usd(totals.total) }}</div>
+      <div class="small text-muted">{{ usd(totals.variable) }} usage + {{ usd(totals.fixed) }} fixed</div>
+    </div></div>
+  </div>
+  <div class="col-sm-6 col-lg-3">
+    <div class="card border-0 shadow-sm h-100"><div class="card-body">
+      <div class="small text-muted">Cost per lead</div>
+      <div class="fs-4 fw-semibold">{{ usd(totals.per_lead) }}</div>
+      <div class="small text-muted">{{ totals.leads }} lead{{ 's' if totals.leads != 1 }} across all clients</div>
+    </div></div>
+  </div>
+  <div class="col-sm-6 col-lg-3">
+    <div class="card border-0 shadow-sm h-100"><div class="card-body">
+      <div class="small text-muted">OpenAI this month</div>
+      <div class="fs-4 fw-semibold {% if budget and month_spent >= budget %}text-danger{% elif budget and month_spent >= 0.8 * budget %}text-warning{% endif %}">{{ usd(month_spent) }}</div>
+      <div class="small text-muted">{% if budget %}of a {{ usd(budget) }} budget; alert at 80%{% else %}no budget set, so no alert{% endif %}</div>
+    </div></div>
+  </div>
+  <div class="col-sm-6 col-lg-3">
+    <div class="card border-0 shadow-sm h-100"><div class="card-body">
+      <div class="small text-muted">IPQS phone checks per day</div>
+      <div class="fs-4 fw-semibold {% if ipqs.limit and ipqs.max >= 0.8 * ipqs.limit %}text-warning{% endif %}">{{ "%.1f"|format(ipqs.avg) }} <span class="fs-6 fw-normal text-muted">avg</span></div>
+      <div class="small text-muted">busiest day {{ ipqs.max }}, today {{ ipqs.today }}{% if ipqs.limit %}, allowance {{ "%g"|format(ipqs.limit) }}/day{% endif %}</div>
+    </div></div>
+  </div>
+</div>
+
+<div class="card border-0 shadow-sm mb-4">
+  <div class="table-responsive">
+    <table class="table table-sm align-middle mb-0 costs-table small">
+      <thead class="table-light">
+        <tr>
+          <th>Client</th><th class="num">Leads</th><th class="num">Call min</th><th class="num">Transcription</th>
+          <th class="num">AI</th><th class="num">Phone checks</th><th class="num">Usage</th><th class="num">Fixed share</th>
+          <th class="num">Total</th><th class="num">Per lead</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in rows %}
+        <tr class="{{ '' if r.active else 'text-muted' }}">
+          <td>{{ r.name }}{% if not r.active and r.name != 'Not tied to a client' %} <span class="badge bg-secondary-subtle text-secondary-emphasis">inactive</span>{% endif %}</td>
+          <td class="num">{{ r.leads }}</td>
+          <td class="num">{{ "%.0f"|format(r.minutes) }}</td>
+          <td class="num">{{ usd(r.transcription) }}</td>
+          <td class="num">{{ usd(r.ai) }}</td>
+          <td class="num">{{ r.phone_checks }}{% if r.phone %} · {{ usd(r.phone) }}{% endif %}</td>
+          <td class="num">{{ usd(r.variable) }}</td>
+          <td class="num">{{ usd(r.fixed) }}</td>
+          <td class="num fw-semibold">{{ usd(r.total) }}</td>
+          <td class="num">{{ usd(r.per_lead) }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="10" class="text-muted text-center py-3">No clients yet.</td></tr>
+        {% endfor %}
+      </tbody>
+      {% if rows %}
+      <tfoot class="table-light fw-semibold">
+        <tr>
+          <td>All clients</td><td class="num">{{ totals.leads }}</td><td class="num">{{ "%.0f"|format(totals.minutes) }}</td>
+          <td class="num">{{ usd(totals.transcription) }}</td><td class="num">{{ usd(totals.ai) }}</td>
+          <td class="num">{{ totals.phone_checks }}{% if totals.phone %} · {{ usd(totals.phone) }}{% endif %}</td>
+          <td class="num">{{ usd(totals.variable) }}</td><td class="num">{{ usd(totals.fixed) }}</td>
+          <td class="num">{{ usd(totals.total) }}</td><td class="num">{{ usd(totals.per_lead) }}</td>
+        </tr>
+      </tfoot>
+      {% endif %}
+    </table>
+  </div>
+</div>
+
+<div class="row g-4">
+  <div class="col-lg-5">
+    <div class="card border-0 shadow-sm">
+      <div class="card-body">
+        <h6 class="fw-semibold mb-1">Settings</h6>
+        <p class="small text-muted mb-3">Used for the numbers above and the OpenAI budget alert email.</p>
+        <form method="post" action="/admin/costs">
+          <input type="hidden" name="csrf_token">
+          <label class="form-label small fw-medium mb-1" for="fixed">Fixed monthly costs ($)</label>
+          <input class="form-control form-control-sm mb-1" id="fixed" name="fixed_monthly_costs" inputmode="decimal"
+                 value="{{ '%g'|format(settings.fixed_monthly_costs) }}">
+          <div class="form-text mb-3">Railway, Postmark, the domain and anything else you pay monthly no matter how many leads come in. Split evenly across active clients.</div>
+          <label class="form-label small fw-medium mb-1" for="budget">OpenAI monthly budget ($)</label>
+          <input class="form-control form-control-sm mb-1" id="budget" name="openai_monthly_budget" inputmode="decimal"
+                 value="{{ '%g'|format(settings.openai_monthly_budget) }}">
+          <div class="form-text mb-3">The team gets an alert email at 80% and at 100%. 0 turns the alert off.</div>
+          <div class="row g-2">
+            <div class="col-6">
+              <label class="form-label small fw-medium mb-1" for="ipqs_limit">IPQS lookups per day</label>
+              <input class="form-control form-control-sm" id="ipqs_limit" name="ipqs_daily_limit" inputmode="numeric"
+                     value="{{ '%g'|format(settings.ipqs_daily_limit) }}">
+            </div>
+            <div class="col-6">
+              <label class="form-label small fw-medium mb-1" for="ipqs_cost">IPQS cost per lookup ($)</label>
+              <input class="form-control form-control-sm" id="ipqs_cost" name="ipqs_cost_per_lookup" inputmode="decimal"
+                     value="{{ '%g'|format(settings.ipqs_cost_per_lookup) }}">
+            </div>
+          </div>
+          <div class="form-text mb-3">Your IPQS plan's allowance, and its price per lookup (0 on the free plan).</div>
+          <button type="submit" class="btn btn-sm btn-primary">Save</button>
+        </form>
+      </div>
+    </div>
+  </div>
+  <div class="col-lg-7">
+    <div class="card border-0 shadow-sm">
+      <div class="card-body small">
+        <h6 class="fw-semibold mb-2">How these are worked out</h6>
+        <ul class="mb-0 ps-3">
+          <li><strong>Transcription:</strong> Google's call length × ${{ "%.4f"|format(prices.transcribe) }} a minute (OpenAI gpt-transcribe list price). Calls Google gives no length for count as $0.</li>
+          <li><strong>AI:</strong> the tokens OpenAI reports for each gpt-4o-mini request (speaker labels, scoring, names) at ${{ "%.2f"|format(prices.mini_in) }} per million in and ${{ "%.2f"|format(prices.mini_out) }} per million out.</li>
+          <li><strong>Phone checks:</strong> every IPQS request, including refused ones, since IPQS bills those too. Until older leads' numbers are all rated, up to 20 a day go to that backlog.</li>
+          <li>Re-processing a lead costs again and shows up here.</li>
+          {% if estimated %}<li><strong>Before this page existed</strong>, usage is estimated from stored leads (call lengths and transcript sizes), so older days are approximate.</li>{% endif %}
+          <li>These are estimates for pricing; OpenAI's and IPQS's own billing pages have the exact charges.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
