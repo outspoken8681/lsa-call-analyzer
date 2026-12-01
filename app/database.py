@@ -119,6 +119,12 @@ ALTER TABLE clients ADD COLUMN IF NOT EXISTS r30_updated_at TEXT;
 -- Google has moved the account's Local Services Ads to a pay-per-lead Performance
 -- Max campaign — its leads then stop appearing in the inbox the scraper reads.
 ALTER TABLE clients ADD COLUMN IF NOT EXISTS ads_customer_id TEXT;
+-- Google's "Rate this lead" survey. google_feedback_submitted mirrors Google's
+-- lead_feedback_submitted flag (set by a rating sent from here OR made in the
+-- Google Ads Leads page); google_feedback_json records what this app sent:
+-- {answer, reason, comment, sent_at, credit_decision}.
+ALTER TABLE leads ADD COLUMN IF NOT EXISTS google_feedback_submitted INTEGER;
+ALTER TABLE leads ADD COLUMN IF NOT EXISTS google_feedback_json TEXT;
 
 CREATE TABLE IF NOT EXISTS webhook_deliveries (
     id              SERIAL PRIMARY KEY,

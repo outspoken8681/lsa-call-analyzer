@@ -193,6 +193,65 @@
     </div>
     {% endif %}
 
+    <!-- Rate in Google (admin only): a person reviews the suggestion and sends it -->
+    {% if not portal_mode and google_rating and google_rating.eligible %}
+    {% set gr = google_rating %}
+    <div class="card border-0 shadow-sm mb-3" id="google-rating-card">
+      <div class="card-body">
+        <h6 class="fw-semibold mb-1"><i class="bi bi-star-half me-1"></i>Rate in Google</h6>
+        {% if gr.sent %}
+          <div class="small text-muted mb-2">Sent {{ gr.sent.sent_at | fmt_call_date }}</div>
+          <div><strong>{{ gr.sent.answer_label }}</strong>{% if gr.sent.reason_label %} · {{ gr.sent.reason_label }}{% endif %}</div>
+          {% if gr.sent.comment %}<div class="small text-muted mt-1">"{{ gr.sent.comment }}"</div>{% endif %}
+          <div class="small mt-2"><i class="bi bi-cash-coin me-1"></i>{{ gr.sent.credit_label }}</div>
+        {% elif gr.rated_elsewhere %}
+          <div class="small text-muted">Already rated in the Google Ads Leads page, so it isn't sent again from here. To see or change that rating, open the lead in Google Ads.</div>
+        {% else %}
+          <div class="small text-muted mb-2">
+            Sends Google's "Rate this lead" survey. Check the suggestion first: a rating may not be changeable once sent.
+          </div>
+          {% if gr.suggestion %}
+          <div class="alert alert-light border small py-2 mb-2">
+            <i class="bi bi-lightbulb me-1"></i><strong>Suggested:</strong> {{ gr.suggestion.why }}
+          </div>
+          {% else %}
+          <div class="alert alert-light border small py-2 mb-2">No suggestion: this lead hasn't been analyzed. Rate it from the recording.</div>
+          {% endif %}
+          <label class="form-label small mb-1" for="gr-answer">Rating</label>
+          <select class="form-select form-select-sm mb-2" id="gr-answer">
+            <option value="">Choose…</option>
+            {% for value, label in gr.answers.items() %}
+            <option value="{{ value }}" {% if gr.suggestion and gr.suggestion.answer == value %}selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+          <div id="gr-reason-wrap">
+            <label class="form-label small mb-1" for="gr-reason">Reason <span class="text-muted">(optional)</span></label>
+            <select class="form-select form-select-sm mb-2" id="gr-reason"></select>
+          </div>
+          <div id="gr-comment-wrap">
+            <label class="form-label small mb-1" for="gr-comment">Comment <span class="text-muted" id="gr-comment-hint">(optional)</span></label>
+            <textarea class="form-control form-control-sm mb-2" id="gr-comment" rows="2" maxlength="{{ gr.max_comment }}">{{ gr.suggestion.comment if gr.suggestion else '' }}</textarea>
+          </div>
+          <div class="d-grid">
+            <button class="btn btn-outline-primary btn-sm" id="gr-send" onclick="sendGoogleRating()">
+              <i class="bi bi-send me-1"></i>Send to Google
+            </button>
+          </div>
+          <script>
+            const GR = {
+              satisfiedAnswers: {{ gr.satisfied_answers | tojson }},
+              satisfiedReasons: {{ gr.satisfied_reasons | tojson }},
+              dissatisfiedReasons: {{ gr.dissatisfied_reasons | tojson }},
+              otherReasons: {{ gr.other_reasons | tojson }},
+              answers: {{ gr.answers | tojson }},
+              suggestedReason: {{ (gr.suggestion.reason if gr.suggestion else none) | tojson }},
+            };
+          </script>
+        {% endif %}
+      </div>
+    </div>
+    {% endif %}
+
     <!-- Actions -->
     {# Leads synced from the Google Ads API (since 2026-11-16) have no lead_url:
        the API doesn't expose the internal id Google's lead page uses, so fall
@@ -512,6 +571,68 @@ async function reanalyze() {
   const data = await res.json();
   showToast(data.message || data.detail, res.ok ? 'primary' : 'danger');
   if (res.ok) setTimeout(() => location.reload(), 5000);
+}
+
+// ── Rate in Google ──────────────────────────────────────────────────────────
+function grSyncFields() {
+  if (typeof GR === 'undefined') return;
+  const answer = document.getElementById('gr-answer').value;
+  const reasonSel = document.getElementById('gr-reason');
+  const keep = reasonSel.value || GR.suggestedReason;
+  const neutral = !answer || answer === 'NEUTRAL';
+  document.getElementById('gr-reason-wrap').style.display = neutral ? 'none' : '';
+  document.getElementById('gr-comment-wrap').style.display = neutral ? 'none' : '';
+  reasonSel.innerHTML = '<option value="">None</option>';
+  if (!neutral) {
+    const reasons = GR.satisfiedAnswers.includes(answer) ? GR.satisfiedReasons : GR.dissatisfiedReasons;
+    for (const [value, label] of reasons) {
+      const opt = new Option(label, value);
+      if (value === keep) opt.selected = true;
+      reasonSel.add(opt);
+    }
+  }
+  const other = GR.otherReasons.includes(reasonSel.value);
+  document.getElementById('gr-comment-hint').textContent = other ? '(required for Other)' : '(optional)';
+}
+
+async function sendGoogleRating() {
+  const answer = document.getElementById('gr-answer').value;
+  const neutral = answer === 'NEUTRAL';
+  const reasonSel = document.getElementById('gr-reason');
+  const reason = neutral ? '' : reasonSel.value;
+  const comment = neutral ? '' : document.getElementById('gr-comment').value.trim();
+  if (!answer) { showToast('Choose a rating first.', 'danger'); return; }
+  if (GR.otherReasons.includes(reason) && !comment) { showToast("'Other' needs a comment.", 'danger'); return; }
+  if (comment && !reason) { showToast('A comment needs a reason.', 'danger'); return; }
+  const summary = GR.answers[answer] + (reason ? ' / ' + reasonSel.options[reasonSel.selectedIndex].text : '');
+  if (!confirm(`Send this rating to Google?\n\n${summary}${comment ? '\n"' + comment + '"' : ''}\n\nGoogle may not let you change it afterwards.`)) return;
+  const btn = document.getElementById('gr-send');
+  btn.disabled = true;
+  try {
+    const res = await fetch(`/leads/${LEAD_ID}/google-feedback`, {
+      method: 'POST',
+      headers: csrfHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ answer, reason, comment }),
+    });
+    const data = await res.json();
+    if (res.ok) {
+      showToast(`Rating sent. ${data.credit_label}.`, 'success');
+      setTimeout(() => location.reload(), 2500);
+    } else {
+      showToast(data.detail || 'Rating not sent.', 'danger');
+      if (res.status === 409) setTimeout(() => location.reload(), 2500);
+      btn.disabled = false;
+    }
+  } catch (e) {
+    showToast('Rating not sent: network error.', 'danger');
+    btn.disabled = false;
+  }
+}
+
+if (document.getElementById('gr-answer')) {
+  document.getElementById('gr-answer').addEventListener('change', grSyncFields);
+  document.getElementById('gr-reason').addEventListener('change', grSyncFields);
+  grSyncFields();
 }
 
 async function deleteLead() {

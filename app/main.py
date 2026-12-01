@@ -67,6 +67,7 @@ from app.webhook import deliver as webhook_deliver
 from app.scraper import ensure_auth, open_login_browser, confirm_login, scrape_lead_audio, scrape_all_leads, run_diagnostics, get_lead_list, scrape_impressions_for_date, scrape_account_summary, AUTH_STATE_PATH
 from app.phone_lookup import lookup_phone_reputation, normalize_phone, to_json as phone_lookup_to_json
 from app import ads_api
+from app import lead_feedback
 from app.r2 import get_audio_bytes as r2_get_audio, upload_audio as r2_upload
 from app.tokens import verify_audio_token
 from app.transcriber import transcribe_audio
@@ -856,10 +857,13 @@ async def _sync_via_ads_api(client: dict, max_leads: int = 50, days: int = 30) -
         try:
             existing = await get_lead(client_id, rec["id"])
             if existing and existing.get("analysis_status") == "completed":
-                # Done already — only keep Google's charge state current
-                # (charged → credited after a credit, etc.).
-                if rec.get("charge_status") and rec["charge_status"] != existing.get("charge_status"):
-                    await update_lead(client_id, rec["id"], {"charge_status": rec["charge_status"]})
+                # Done already — only keep Google's charge state and "rated"
+                # flag current (charged → credited after a credit, a rating
+                # made in the Google Ads Leads page, etc.).
+                fresh = {k: rec[k] for k in ("charge_status", "google_feedback_submitted")
+                         if rec.get(k) is not None and rec[k] != existing.get(k)}
+                if fresh:
+                    await update_lead(client_id, rec["id"], fresh)
                 continue
             lead = await _materialize_api_lead(client, rec)
             if existing:
@@ -1671,6 +1675,7 @@ async def lead_detail(request: Request, lead_id: str):
         **ctx,
         "lead": lead,
         "webhook_deliveries": webhook_deliveries,
+        "google_rating": _google_rating_context(current_client, lead),
     })
 
 
@@ -1889,6 +1894,89 @@ async def update_contact_name(request: Request, lead_id: str, _csrf: None = Depe
     name = (body.get("contact_name") or "").strip() or None
     await update_lead(client["id"], lead_id, {"contact_name": name})
     return {"contact_name": name}
+
+
+def _google_rating_context(client: dict | None, lead: dict) -> dict:
+    """Everything the lead page's "Rate in Google" card needs."""
+    try:
+        sent = json.loads(lead.get("google_feedback_json") or "null")
+    except Exception:
+        sent = None
+    if sent:
+        sent = {**sent,
+                "answer_label": lead_feedback.ANSWERS.get(sent.get("answer"), sent.get("answer")),
+                "reason_label": (lead_feedback.SATISFIED_REASONS.get(sent.get("reason"))
+                                 or lead_feedback.DISSATISFIED_REASONS.get(sent.get("reason"))),
+                "credit_label": lead_feedback.CREDIT_DECISIONS.get(sent.get("credit_decision"),
+                                                                   sent.get("credit_decision"))}
+    eligible = bool(client and not client.get("is_demo") and ads_api.enabled()
+                    and ads_api.normalize_customer_id(client.get("ads_customer_id")))
+    return {
+        "eligible": eligible,
+        "sent": sent,
+        "rated_elsewhere": bool(lead.get("google_feedback_submitted")) and not sent,
+        "suggestion": lead_feedback.suggest(lead),
+        "answers": lead_feedback.ANSWERS,
+        "satisfied_answers": list(lead_feedback.SATISFIED_ANSWERS),
+        # Lists of [value, label], not dicts: Jinja's tojson sorts dict keys,
+        # which would lose the deliberate order (most common reasons first).
+        "satisfied_reasons": list(map(list, lead_feedback.SATISFIED_REASONS.items())),
+        "dissatisfied_reasons": list(map(list, lead_feedback.DISSATISFIED_REASONS.items())),
+        "other_reasons": list(lead_feedback.OTHER_REASONS),
+        "max_comment": lead_feedback.MAX_COMMENT,
+    }
+
+
+_rating_in_flight: set[str] = set()
+
+
+@app.post("/leads/{lead_id}/google-feedback")
+async def send_google_feedback(request: Request, lead_id: str, _csrf: None = Depends(_csrf_header)):
+    """Send a person's "Rate this lead" answer to Google. Never called automatically."""
+    if not _is_admin(request):
+        raise HTTPException(status_code=403)
+    ctx = await _admin_context(request)
+    client = ctx["current_client"]
+    if not client:
+        raise HTTPException(status_code=400, detail="No client selected.")
+    cid = ads_api.normalize_customer_id(client.get("ads_customer_id"))
+    if client.get("is_demo") or not cid or not ads_api.enabled():
+        raise HTTPException(status_code=400, detail="This account isn't connected to Google Ads, so leads can't be rated from here.")
+    lead = await get_lead(client["id"], lead_id)
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found.")
+    if lead.get("google_feedback_json") or lead.get("google_feedback_submitted"):
+        raise HTTPException(status_code=409, detail="This lead has already been rated in Google.")
+    body = await request.json()
+    try:
+        answer, reason, comment = lead_feedback.validate(body.get("answer"), body.get("reason"), body.get("comment"))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    key = f"{client['id']}:{lead_id}"
+    if key in _rating_in_flight:
+        raise HTTPException(status_code=409, detail="This rating is already being sent.")
+    _rating_in_flight.add(key)
+    try:
+        # Google is the source of truth: a rating made in the Google Ads Leads
+        # page since our last sync must not be overwritten or duplicated.
+        try:
+            if await ads_api.lead_feedback_submitted(cid, lead_id):
+                await update_lead(client["id"], lead_id, {"google_feedback_submitted": 1})
+                raise HTTPException(status_code=409, detail="This lead was already rated in Google Ads.")
+            decision = await ads_api.provide_lead_feedback(cid, lead_id, answer, reason, comment)
+        except ads_api.AdsApiError as e:
+            logger.warning(f"[{client['slug']}] Lead {lead_id}: rating not sent: {e}")
+            raise HTTPException(status_code=502, detail=f"Google didn't accept the rating: {e}")
+        record = {"answer": answer, "reason": reason, "comment": comment, "credit_decision": decision,
+                  # Eastern, like the other displayed times (fmt_call_date shows it as-is).
+                  "sent_at": _datetime.now(_EASTERN).replace(tzinfo=None).isoformat(timespec="seconds")}
+        await update_lead(client["id"], lead_id, {"google_feedback_json": json.dumps(record),
+                                                  "google_feedback_submitted": 1})
+        logger.info(f"[{client['slug']}] Lead {lead_id}: rated {answer}/{reason} in Google → {decision}")
+    finally:
+        _rating_in_flight.discard(key)
+    return {**record, "credit_label": lead_feedback.CREDIT_DECISIONS.get(decision, decision)}
 
 
 @app.delete("/leads/{lead_id}")

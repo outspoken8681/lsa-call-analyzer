@@ -102,13 +102,18 @@ def _api_error_message(r: httpx.Response) -> str:
         return r.text[:300]
 
 
-async def search(customer_id: str, query: str) -> list[dict]:
-    """Run a GAQL query and return every result row (follows pagination)."""
+async def _headers(customer_id: str) -> dict:
     token = await _access_token()
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     login = normalize_customer_id(_env("GOOGLE_ADS_LOGIN_CUSTOMER_ID"))
     if login and login != customer_id:
         headers["login-customer-id"] = login
+    return headers
+
+
+async def search(customer_id: str, query: str) -> list[dict]:
+    """Run a GAQL query and return every result row (follows pagination)."""
+    headers = await _headers(customer_id)
     url = f"https://googleads.googleapis.com/{API_VERSION}/customers/{customer_id}/googleAds:search"
     rows: list[dict] = []
     body: dict = {"query": query}
@@ -221,6 +226,8 @@ def normalize_lead(lead: dict, convs: list[dict], tz_name: str) -> dict:
         "job_type": service_label(lead.get("serviceId")),
         "call_date": to_call_date(parse_api_datetime(lead.get("creationDateTime"), tz_name)),
         "charge_status": charge_status(lead),
+        # True once anyone rated the lead (here or in the Google Ads Leads page).
+        "google_feedback_submitted": 1 if lead.get("leadFeedbackSubmitted") else 0,
     }
     if is_message:
         rec["transcript"] = message_transcript(
@@ -253,7 +260,8 @@ async def fetch_leads(customer_id: str, days: int = 30, lead_id: str | None = No
                local_services_lead.creation_date_time, local_services_lead.lead_charged,
                local_services_lead.lead_status, local_services_lead.service_id,
                local_services_lead.contact_details,
-               local_services_lead.credit_details.credit_state
+               local_services_lead.credit_details.credit_state,
+               local_services_lead.lead_feedback_submitted
         FROM local_services_lead WHERE {where}
         ORDER BY local_services_lead.creation_date_time DESC""")
     if not leads:
@@ -275,6 +283,50 @@ async def fetch_leads(customer_id: str, days: int = 30, lead_id: str | None = No
         by_lead.setdefault((c.get("lead") or "").rsplit("/", 1)[-1], []).append(c)
     return [normalize_lead(r["localServicesLead"], by_lead.get(str(r["localServicesLead"]["id"]), []), tz_name)
             for r in leads]
+
+
+# ── Lead feedback ("Rate this lead") ──────────────────────────────────────────
+
+async def lead_feedback_submitted(customer_id: str, lead_id: str) -> bool:
+    """True if feedback was already given for this lead (by anyone, anywhere)."""
+    rows = await search(customer_id, f"""
+        SELECT local_services_lead.lead_feedback_submitted FROM local_services_lead
+        WHERE local_services_lead.id = {int(lead_id)}""")
+    if not rows:
+        raise AdsApiError(f"Lead {lead_id} not found in Google Ads account {customer_id}.")
+    return bool(rows[0].get("localServicesLead", {}).get("leadFeedbackSubmitted"))
+
+
+async def provide_lead_feedback(customer_id: str, lead_id: str, answer: str,
+                                reason: str | None = None, comment: str | None = None) -> str:
+    """
+    Send the "Rate this lead" survey for one lead. Returns Google's bonus-credit
+    decision (e.g. SUCCESS_NOT_REACHED_THRESHOLD, FAIL_NOT_ELIGIBLE).
+
+    answer:  VERY_SATISFIED | SATISFIED | NEUTRAL | DISSATISFIED | VERY_DISSATISFIED
+    reason:  a SurveySatisfiedReason for the satisfied answers, a
+             SurveyDissatisfiedReason for the dissatisfied ones; none for NEUTRAL.
+    Validation of the combination lives in app/lead_feedback.py.
+    """
+    body: dict = {"surveyAnswer": answer}
+    if reason:
+        details: dict = {}
+        if answer in ("VERY_SATISFIED", "SATISFIED"):
+            details["surveySatisfiedReason"] = reason
+            key = "surveySatisfied"
+        else:
+            details["surveyDissatisfiedReason"] = reason
+            key = "surveyDissatisfied"
+        if comment:
+            details["otherReasonComment"] = comment
+        body[key] = details
+    url = (f"https://googleads.googleapis.com/{API_VERSION}/customers/{customer_id}"
+           f"/localServicesLeads/{int(lead_id)}:provideLeadFeedback")
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.post(url, headers=await _headers(customer_id), json=body)
+    if r.status_code != 200:
+        raise AdsApiError(f"Google Ads API {r.status_code}: {_api_error_message(r)}")
+    return r.json().get("creditIssuanceDecision") or "UNSPECIFIED"
 
 
 async def download_recording(url: str, attempts: int = 3) -> bytes:
