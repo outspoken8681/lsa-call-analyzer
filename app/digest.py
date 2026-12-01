@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from app import alerts
+from app.timeutil import lead_time, utc_floor
 from app.database import (get_all_clients, get_leads_between, list_portal_users, log_activity,
                           mark_digest_sent)
 
@@ -32,17 +33,6 @@ def period(frequency: str, now: datetime) -> tuple[datetime, datetime, str]:
     if frequency == "daily":
         return today - timedelta(days=1), today, "yesterday"
     return today - timedelta(days=7), today, "this past week"
-
-
-def _utc_text(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds")
-
-
-def _eastern(call_date: str) -> datetime | None:
-    try:
-        return datetime.fromisoformat(call_date[:19]).replace(tzinfo=timezone.utc).astimezone(_EASTERN)
-    except (TypeError, ValueError):
-        return None
 
 
 def build(client: dict, leads: list[dict], label: str, portal_url: str) -> tuple[str, str]:
@@ -78,7 +68,7 @@ def build(client: dict, leads: list[dict], label: str, portal_url: str) -> tuple
                     service = (json.loads(l.get("analysis_json") or "{}").get("service_requested") or "").strip()
                 except ValueError:
                     service = ""
-                when = _eastern(l.get("call_date") or "")
+                when = lead_time(l.get("call_date"))
                 who = (l.get("contact_name") or l.get("caller_name") or "Unknown caller").strip()
                 parts = [who, when.strftime("%a %-I:%M %p") if when else None, service or l.get("job_type"),
                          f"{l['qualification_score']}/5"]
@@ -96,7 +86,7 @@ async def send_for_client(client: dict, frequency: str, base_url: str, now: date
                           to: list[str] | None = None) -> str:
     """Build and send one digest. `to` overrides the recipients (previews). Returns a status line."""
     start, end, label = period(frequency, now)
-    leads = [l for l in await get_leads_between(client["id"], _utc_text(start), _utc_text(end))
+    leads = [l for l in await get_leads_between(client["id"], utc_floor(start), utc_floor(end))
              if l.get("analysis_status") == "completed" or l.get("lead_type") == "message"]
     if frequency == "daily" and not leads and to is None:
         return "skipped: no leads yesterday"

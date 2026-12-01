@@ -13,6 +13,8 @@ import logging
 import os
 from typing import Optional
 
+from app.timeutil import SQL_EASTERN_DAY
+
 logger = logging.getLogger(__name__)
 
 _pool: asyncpg.Pool | None = None
@@ -494,6 +496,26 @@ async def get_webhook_deliveries_for_lead(client_id: int, lead_id: str) -> list[
         return [dict(r) for r in rows]
 
 
+async def convert_demo_call_dates_to_utc() -> int:
+    """One-time fix: the demo seed stored call_date in Eastern, real leads are in
+    UTC. Shift demo leads to UTC once (guarded by an app_settings flag, in the
+    same transaction). Returns rows changed, 0 when already done."""
+    async with _get_pool().acquire() as conn:
+        async with conn.transaction():
+            first = await conn.fetchval(
+                """INSERT INTO app_settings (key, value, updated_at) VALUES ('demo_call_dates_utc', '1', NOW())
+                   ON CONFLICT (key) DO NOTHING RETURNING key""")
+            if not first:
+                return 0
+            status = await conn.execute(
+                """UPDATE leads SET call_date = to_char(
+                       (call_date::timestamp AT TIME ZONE 'America/New_York') AT TIME ZONE 'UTC',
+                       'YYYY-MM-DD"T"HH24:MI:SS')
+                   WHERE client_id IN (SELECT id FROM clients WHERE is_demo = 1)
+                     AND call_date ~ '^\\d{4}-\\d{2}-\\d{2}T'""")
+            return int(status.split()[-1])
+
+
 async def shift_client_dates(client_id: int, days: int) -> None:
     """
     Move every lead timestamp and daily-metric date for a client forward by
@@ -621,11 +643,12 @@ async def get_setting_updated_at(key: str) -> Optional[str]:
         return val.isoformat() if val else None
 
 
-async def get_agency_stats(d7: str, d30: str, d14: str) -> dict[int, dict]:
+async def get_agency_stats(d7: str, d30: str, d14: str, imp_from: str) -> dict[int, dict]:
     """
     Per-client aggregates for the agency dashboard, keyed by client_id.
-    d7/d30/d14 are ISO date floors (call_date is stored as ISO text, so string
-    comparison is chronological).
+    d7/d30/d14 are call_date floors in its stored form, naive-UTC ISO text
+    (string comparison is chronological); `daily` is keyed by Eastern day.
+    imp_from is the first Eastern day ('YYYY-MM-DD') of the 7-day impressions.
     """
     stats: dict[int, dict] = {}
 
@@ -651,9 +674,9 @@ async def get_agency_stats(d7: str, d30: str, d14: str) -> dict[int, dict]:
                      missed_7d=r["missed_7d"], spam_30d=r["spam_30d"])
 
         for r in await conn.fetch(
-            """SELECT client_id, LEFT(call_date, 10) AS day, COUNT(*) AS n
-               FROM leads WHERE call_date >= $1
-               GROUP BY client_id, LEFT(call_date, 10)""",
+            f"""SELECT client_id, {SQL_EASTERN_DAY} AS day, COUNT(*) AS n
+               FROM leads WHERE call_date >= $1 AND call_date ~ '^\\d{{4}}-\\d{{2}}-\\d{{2}}T'
+               GROUP BY 1, 2""",
             d14,
         ):
             bucket(r["client_id"])["daily"][r["day"]] = r["n"]
@@ -661,7 +684,7 @@ async def get_agency_stats(d7: str, d30: str, d14: str) -> dict[int, dict]:
         for r in await conn.fetch(
             """SELECT client_id, COALESCE(SUM(impressions), 0) AS imp
                FROM daily_metrics WHERE date >= $1 GROUP BY client_id""",
-            d7,
+            imp_from,
         ):
             bucket(r["client_id"])["impressions_7d"] = r["imp"]
 
@@ -810,7 +833,7 @@ SCRUB_COLUMNS = (
 
 
 async def get_leads_due_for_scrub(before_call_date: str, limit: int = 500) -> list[dict]:
-    """Leads called before before_call_date (Eastern ISO) not yet scrubbed, non-demo clients."""
+    """Leads called before before_call_date (naive-UTC ISO, as stored) not yet scrubbed, non-demo clients."""
     async with _get_pool().acquire() as conn:
         rows = await conn.fetch(
             """SELECT l.id, l.client_id, l.audio_url, l.audio_path

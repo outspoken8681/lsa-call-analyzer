@@ -53,6 +53,7 @@ from app.database import (
     get_account_notes,
     delete_account_note,
     get_agency_stats,
+    convert_demo_call_dates_to_utc,
     get_max_lead_date,
     shift_client_dates,
     init_db,
@@ -89,6 +90,7 @@ from app import lead_feedback
 from app import alerts
 from app import retention
 from app import digest
+from app.timeutil import fmt_lead_time, lead_day, lead_time, utc_floor
 from app.r2 import delete_audio as r2_delete
 from app.r2 import get_audio_bytes as r2_get_audio, upload_audio as r2_upload
 from app.tokens import verify_audio_token
@@ -474,7 +476,8 @@ def _fmt_call_date(date_str: str | None) -> str:
     return f"{day}, {month_day} at {time}"
 
 
-templates.env.filters["fmt_call_date"] = _fmt_call_date
+templates.env.filters["fmt_call_date"] = _fmt_call_date   # naive-Eastern timestamps
+templates.env.filters["fmt_lead_time"] = fmt_lead_time    # naive-UTC: call_date, webhook attempts
 
 
 def _fmt_activity_time(dt) -> str:
@@ -742,6 +745,9 @@ async def _roll_demo_dates() -> None:
     once a day. No-op when already current. Never raises.
     """
     try:
+        moved = await convert_demo_call_dates_to_utc()
+        if moved:
+            logger.info(f"[demo] Stored {moved} demo call time(s) in UTC, like real leads.")
         today = _datetime.now(_EASTERN).date()
         for client in await get_all_clients():
             if not client.get("is_demo"):
@@ -749,7 +755,7 @@ async def _roll_demo_dates() -> None:
             newest = await get_max_lead_date(client["id"])
             if not newest:
                 continue
-            gap = (today - _datetime.fromisoformat(newest).date()).days
+            gap = (today - lead_day(newest)).days
             if gap <= 0:
                 continue
             await shift_client_dates(client["id"], gap)
@@ -1154,19 +1160,6 @@ def _enrich_leads(leads: list[dict]) -> list[dict]:
     return leads
 
 
-def _parse_call_date(date_str: str | None):
-    """Parse a stored call_date string into a Python date object, or None."""
-    if not date_str:
-        return None
-    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f",
-                "%m/%d/%y %I:%M %p", "%B %d, %Y %I:%M %p", "%b %d, %Y %I:%M %p"):
-        try:
-            return _datetime.strptime(date_str.replace(" at ", " "), fmt).date()
-        except ValueError:
-            continue
-    return None
-
-
 async def _get_week_chart_data(client_id: int) -> tuple[str, str, bool]:
     """Return (chart_leads_json, weeks_json, has_impressions) for the past 6 Sun–Sat weeks."""
     today_et = _datetime.now(_EASTERN).date()
@@ -1178,7 +1171,7 @@ async def _get_week_chart_data(client_id: int) -> tuple[str, str, bool]:
     all_recent = _enrich_leads(await get_all_leads(client_id, limit=500, offset=0))
     chart_leads = []
     for lead in all_recent:
-        d = _parse_call_date(lead.get("call_date"))
+        d = lead_day(lead.get("call_date"))
         if not d or not (range_start <= d <= range_end):
             continue
         ad = lead.get("analysis_data") or {}
@@ -1626,8 +1619,7 @@ async def admin_clients(request: Request):
     if not _is_admin(request):
         return RedirectResponse("/admin/login", status_code=302)
     ctx = await _admin_context(request)
-    since = (_datetime.now(_EASTERN) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S")
-    stats = await get_client_setup_stats(since)
+    stats = await get_client_setup_stats(utc_floor(_datetime.now(_EASTERN) - timedelta(days=7)))
     manager = _manager_account_id()
     setup = {c["id"]: _setup_checklist(c, stats.get(c["id"], {}), manager) for c in ctx["all_clients"]}
     gaps = [c["name"] for c in ctx["all_clients"] if setup.get(c["id"]) and not all(i["done"] for i in setup[c["id"]])]
@@ -1863,10 +1855,9 @@ async def agency_dashboard(request: Request):
     ctx = await _admin_context(request)
 
     today = _datetime.now(_EASTERN).date()
-    d7  = (today - timedelta(days=6)).isoformat()    # rolling 7 days incl. today
-    d14 = (today - timedelta(days=13)).isoformat()
-    d30 = (today - timedelta(days=29)).isoformat()
-    stats = await get_agency_stats(d7, d30, d14)
+    # Eastern day floors as UTC call_date text (rolling 7 days incl. today)
+    d7, d14, d30 = (utc_floor(today - timedelta(days=n)) for n in (6, 13, 29))
+    stats = await get_agency_stats(d7, d30, d14, (today - timedelta(days=6)).isoformat())
 
     spark_days = [(today - timedelta(days=13 - i)).isoformat() for i in range(14)]
     # last_synced_at is stored as naive Eastern local time — compare naively
@@ -2032,6 +2023,11 @@ async def _scan_all_clients_task(clients: list[dict]):
     logger.info(f"[scan-all] All {len(clients)} client(s) scanned.")
 
 
+def _csv_time(call_date: str | None) -> str:
+    dt = lead_time(call_date)
+    return dt.strftime("%Y-%m-%d %H:%M") if dt else (call_date or "")
+
+
 def _leads_csv_response(client: dict, leads: list[dict]) -> Response:
     """Build a CSV download of a client's leads (one row per lead)."""
     import csv
@@ -2039,7 +2035,7 @@ def _leads_csv_response(client: dict, leads: list[dict]) -> Response:
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow([
-        "Lead ID", "Date", "Type", "Answered", "Caller Name", "Contact Name",
+        "Lead ID", "Date (Eastern)", "Type", "Answered", "Caller Name", "Contact Name",
         "Phone", "Location", "Job Type", "Duration (sec)", "Charge Status",
         "Lead Score (1-5)", "Spam Verdict", "Spam Score (0-100)", "Spam Reasons",
         "Service Requested", "Follow-up Required", "Follow-up Notes",
@@ -2054,7 +2050,7 @@ def _leads_csv_response(client: dict, leads: list[dict]) -> Response:
                     else "Yes" if l.get("is_answered") == 1
                     else "Missed" if l.get("is_answered") == 0 else "")
         w.writerow([
-            l.get("id"), l.get("call_date"), l.get("lead_type") or "phone", answered,
+            l.get("id"), _csv_time(l.get("call_date")), l.get("lead_type") or "phone", answered,
             l.get("caller_name"), l.get("contact_name"), l.get("caller_phone"),
             l.get("location"), l.get("job_type"), l.get("call_duration_seconds"),
             l.get("charge_status"), l.get("qualification_score"),

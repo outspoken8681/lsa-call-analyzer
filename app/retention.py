@@ -24,6 +24,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from app import r2
+from app.timeutil import utc_floor
 from app.database import (delete_client, get_client_audio, get_clients_due_for_deletion,
                           get_leads_due_for_scrub, log_activity, scrub_lead)
 
@@ -37,13 +38,14 @@ SYSTEM_ACTOR = "Automatic cleanup"
 
 
 def retention_cutoff(now: datetime) -> str:
-    """Eastern call_date before which leads are scrubbed ('YYYY-MM-DDTHH:MM:SS')."""
+    """call_date (naive-UTC text, as stored) before which leads are scrubbed: 13 months
+    back from today, at Eastern midnight."""
     et = now.astimezone(_EASTERN)
     month = et.month - RETENTION_MONTHS
     year = et.year + (month - 1) // 12
     month = (month - 1) % 12 + 1
     day = min(et.day, 28)   # avoid invalid dates (e.g. 31st); a few days' slack is fine
-    return et.replace(year=year, month=month, day=day).strftime("%Y-%m-%dT%H:%M:%S")
+    return utc_floor(et.replace(year=year, month=month, day=day).date())
 
 
 def offboard_deadline(now: datetime | None = None) -> datetime:

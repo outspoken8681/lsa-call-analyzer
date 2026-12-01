@@ -47,7 +47,7 @@
           <dd class="col-7">{{ lead.location or '—' }}</dd>
 
           <dt class="col-5 text-muted">Date</dt>
-          <dd class="col-7">{{ lead.call_date | fmt_call_date }}</dd>
+          <dd class="col-7">{{ lead.call_date | fmt_lead_time }}</dd>
 
           <dt class="col-5 text-muted">Duration</dt>
           <dd class="col-7">
@@ -166,13 +166,13 @@
           <div>
             <span class="text-muted">Attempt {{ d.attempts }}</span>
             {% if d.last_attempt_at %}
-            <span class="text-muted ms-1">· {{ d.last_attempt_at | fmt_call_date }}</span>
+            <span class="text-muted ms-1">· {{ d.last_attempt_at | fmt_lead_time }}</span>
             {% endif %}
             {% if d.response_code %}
             <span class="badge bg-secondary ms-1" style="font-size:10px;">HTTP {{ d.response_code }}</span>
             {% endif %}
             {% if d.status == 'retrying' and d.next_attempt_at %}
-            <div class="text-muted" style="font-size:10px;">Next retry: {{ d.next_attempt_at | fmt_call_date }}</div>
+            <div class="text-muted" style="font-size:10px;">Next retry: {{ d.next_attempt_at | fmt_lead_time }}</div>
             {% endif %}
             {% if d.error_message %}
             <div class="text-danger mt-1" style="font-size:10px;word-break:break-all;">{{ d.error_message[:200] }}</div>

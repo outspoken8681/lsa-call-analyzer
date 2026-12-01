@@ -41,6 +41,7 @@ from email.message import EmailMessage
 from zoneinfo import ZoneInfo
 
 from app import phone_lookup
+from app.timeutil import lead_time, utc_floor
 from app.database import (get_client_lead_activity, get_setting, get_unfinished_recent_leads,
                           set_setting)
 
@@ -196,7 +197,7 @@ async def note_auto_sync_finished() -> None:
 # ── Checks ────────────────────────────────────────────────────────────────────
 
 def _parse_naive(s: str | None, tz) -> datetime | None:
-    """Stored timestamps are naive ISO strings: call_date/last_synced_at in Eastern, scraped_at in UTC."""
+    """Stored timestamps are naive ISO strings: call_date and scraped_at in UTC, last_synced_at in Eastern."""
     if not s:
         return None
     try:
@@ -216,8 +217,7 @@ async def collect_problems(sync_enabled: bool, now: datetime | None = None) -> l
     problems: list[dict] = []
 
     # 1) Leads: credit/key errors and leads stuck unanalyzed.
-    since = (now_et - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S")
-    unfinished = await get_unfinished_recent_leads(since)
+    unfinished = await get_unfinished_recent_leads(utc_floor(now - timedelta(days=7)))
     credit = [l for l in unfinished if any(m in (l.get("error_message") or "").lower() for m in _CREDIT_MARKERS)]
     if credit:
         sample = credit[0]["error_message"][:160]
@@ -228,7 +228,7 @@ async def collect_problems(sync_enabled: bool, now: datetime | None = None) -> l
     for l in unfinished:
         if l in credit:
             continue
-        seen = _parse_naive(l.get("scraped_at"), timezone.utc) or _parse_naive(l.get("call_date"), _EASTERN)
+        seen = _parse_naive(l.get("scraped_at"), timezone.utc) or _parse_naive(l.get("call_date"), timezone.utc)
         if seen and now - seen > timedelta(hours=STUCK_AFTER_HOURS):
             stuck.append(l)
     if stuck:
@@ -240,7 +240,7 @@ async def collect_problems(sync_enabled: bool, now: datetime | None = None) -> l
                            "\n".join(lines)))
 
     # 2) Sync health.
-    clients = await get_client_lead_activity((now_et - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S"))
+    clients = await get_client_lead_activity(utc_floor(now - timedelta(days=30)))
     for c in clients:
         raw = await get_setting(f"{SYNC_ERROR_PREFIX}{c['id']}")
         if raw:
@@ -272,7 +272,7 @@ async def collect_problems(sync_enabled: bool, now: datetime | None = None) -> l
 
     # 3) Accounts that went quiet (ads paused, account moved, sync silently empty).
     for c in clients:
-        newest = _parse_naive(c.get("newest_call"), _EASTERN)
+        newest = lead_time(c.get("newest_call"))
         if (c.get("leads_30d") or 0) >= QUIET_MIN_LEADS_30D and newest and now - newest > timedelta(days=QUIET_DAYS):
             problems.append(_p(f"quiet:{c['id']}", f"{c['name']}: no new leads in {QUIET_DAYS}+ days",
                                f"{c['leads_30d']} leads in the last 30 days, newest {newest.strftime('%b %-d')}. "

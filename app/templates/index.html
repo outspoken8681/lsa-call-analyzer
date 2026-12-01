@@ -340,7 +340,7 @@
           </td>
           <td class="small text-muted" data-value="{{ (lead.job_type or '') | lower }}">{{ lead.job_type or '—' }}</td>
           <td class="small text-muted" data-value="{{ (lead.location or '') | lower }}">{{ lead.location or '—' }}</td>
-          <td class="text-nowrap text-muted small" data-value="{{ lead.call_date or '' }}">{{ lead.call_date | fmt_call_date }}</td>
+          <td class="text-nowrap text-muted small" data-value="{{ lead.call_date or '' }}">{{ lead.call_date | fmt_lead_time }}</td>
           <td class="text-muted small" data-value="{{ lead.call_duration_seconds or 0 }}">
             {% if lead.call_duration_seconds %}
               {{ lead.call_duration_seconds // 60 }}:{{ '%02d' % (lead.call_duration_seconds % 60) }}

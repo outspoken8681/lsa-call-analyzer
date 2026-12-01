@@ -29,6 +29,7 @@ load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 import app.database as db                      # noqa: E402
 from app.r2 import upload_audio, _enabled as r2_enabled   # noqa: E402
+from app.timeutil import EASTERN, utc_floor               # noqa: E402
 
 SLUG = "really-great-personal-injury"
 NAME = "Really Great Personal Injury Attorneys"
@@ -191,7 +192,7 @@ def build_leads(now: datetime, audio_key: str | None) -> list[dict]:
     def base(dt, **kw) -> dict:
         d = {
             "id": nid(), "lead_type": "phone", "location": rng.choice(CITIES),
-            "call_date": dt.isoformat(timespec="seconds"), "lead_url": LEAD_DETAIL_URL,
+            "call_date": utc_floor(dt), "lead_url": LEAD_DETAIL_URL,
             "scrape_status": "completed", "transcription_status": "completed",
             "analysis_status": "completed", **stamp(dt),
         }
@@ -358,7 +359,7 @@ def _spam_lead(base, dt, i, audio_key) -> dict:
 
 async def main() -> None:
     await db.init_db()
-    now = datetime.now().replace(microsecond=0)
+    now = datetime.now(EASTERN).replace(tzinfo=None, microsecond=0)   # lead times built in Eastern
 
     # 1) fresh demo client
     existing = await db.get_client_by_slug(SLUG)
@@ -398,7 +399,7 @@ async def main() -> None:
         await db.upsert_daily_metric(cid, day.isoformat(), base_val + rng.randrange(-25, 45))
 
     # 5) client metadata: 30-day summary at ~$85/lead + demo flags
-    cutoff = (now - timedelta(days=30)).isoformat(timespec="seconds")
+    cutoff = utc_floor(now - timedelta(days=30))   # call_date is stored in UTC
     charged = [l for l in leads
                if l["call_date"] >= cutoff and (l.get("charge_status") or "").startswith("Charged")]
     spend = round(len(charged) * COST_PER_LEAD + rng.uniform(-40, 40), 2)

@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 
 from openai import AsyncOpenAI
 
+from app.timeutil import fmt_lead_time
+
 logger = logging.getLogger(__name__)
 
 client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
@@ -32,7 +34,7 @@ async def analyze_transcript(transcript: str, lead_metadata: dict = None) -> dic
         if lead_metadata.get("caller_name"):
             context_parts.append(f"Caller name: {lead_metadata['caller_name']}")
         if lead_metadata.get("call_date"):
-            context_parts.append(f"Date: {lead_metadata['call_date']}")
+            context_parts.append(f"Date: {fmt_lead_time(lead_metadata['call_date'])} (Eastern)")
         if not is_message and lead_metadata.get("call_duration_seconds"):
             secs = lead_metadata["call_duration_seconds"]
             context_parts.append(f"Call duration: {secs // 60}m {secs % 60}s")
